@@ -45,7 +45,7 @@ authorship = [
 ]
 benchmark = [
     "scikit-learn>=1.8,<2",
-    "pyarrow>=19,<25"
+    "pyarrow>=19,<27"
 ]
 chunking = [
     "chonkie>=1.7,<1.8"
@@ -85,7 +85,7 @@ browser = [
 ]
 all = [
     "scikit-learn>=1.8,<2",
-    "pyarrow>=19,<25",
+    "pyarrow>=19,<27",
     "chonkie[code]>=1.7,<1.8",
     "apted>=1.0,<2",
     "bert-score>=0.3.13,<0.4",
