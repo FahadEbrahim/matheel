@@ -62,12 +62,12 @@ sentence_transformers = [
     "sentencepiece>=0.2,<0.3"
 ]
 model2vec = [
-    "model2vec>=0.10,<0.11"
+    "model2vec>=0.10,<0.12"
 ]
 semantic = [
     "sentence-transformers>=6.1.0,<7",
     "sentencepiece>=0.2,<0.3",
-    "model2vec>=0.10,<0.11"
+    "model2vec>=0.10,<0.12"
 ]
 gradio = [
     "scikit-learn>=1.8,<2",
@@ -91,7 +91,7 @@ all = [
     "bert-score>=0.3.13,<0.4",
     "sentence-transformers>=6.1.0,<7",
     "sentencepiece>=0.2,<0.3",
-    "model2vec>=0.10,<0.11",
+    "model2vec>=0.10,<0.12",
     "umap-learn>=0.6.0,<0.7",
     "gradio>=6.32.0,<7",
     "huggingface-hub>=1,<3"
