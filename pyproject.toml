@@ -35,7 +35,7 @@ dependencies = [
     "networkx>=3,<4",
     "tqdm>=4.66.3,<5",
     "tree-sitter>=0.25.2,<0.28",
-    "tree-sitter-language-pack>=1.25,<1.30",
+    "tree-sitter-language-pack>=1.25,<2.2",
     "func-timeout>=4,<5"
 ]
 
