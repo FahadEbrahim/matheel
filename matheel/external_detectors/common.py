@@ -133,6 +133,34 @@ def _result_bytes(paths):
     return total
 
 
+def _cleanup_detector(process):
+    """Reap the child even when the host denies process-group signaling."""
+    notes = []
+    kill_child = True
+    if os.name == "posix":
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+            kill_child = False
+        except ProcessLookupError:
+            pass  # The group has already exited.
+        except OSError as exc:
+            notes.append(f"Detector process-group cleanup failed ({type(exc).__name__}).")
+
+    try:
+        if kill_child and process.poll() is None:
+            process.kill()
+    except ProcessLookupError:
+        pass  # Exited between poll and kill.
+    except OSError as exc:
+        notes.append(f"Detector child termination failed ({type(exc).__name__}).")
+    try:
+        # An unsuccessful kill must not turn a detector timeout into an unbounded wait.
+        process.wait(timeout=1)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        notes.append(f"Detector child wait failed ({type(exc).__name__}).")
+    return notes
+
+
 def run_local(command, *, cwd, timeout_seconds, max_output_bytes=2_000_000, result_paths=(), max_result_bytes=None,
               environment_overrides=None, allowed_return_codes=(0,)):
     """Run without a shell; bound output and wall time and reap a POSIX process group."""
@@ -170,16 +198,19 @@ def run_local(command, *, cwd, timeout_seconds, max_output_bytes=2_000_000, resu
                 # Tool output can include source text and private paths. Do not
                 # copy it into published error rows or exception messages.
                 raise DetectorError(f"Local detector exited with status {process.returncode}; no scores were accepted.")
-            return log_path.read_text(encoding="utf-8", errors="replace")
-        finally:
-            if os.name == "posix":
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-            elif process.poll() is None:
-                process.kill()
-            process.wait()
+            output = log_path.read_text(encoding="utf-8", errors="replace")
+        except BaseException as failure:
+            # Retain the primary failure and keep private OS messages out of diagnostics.
+            for note in _cleanup_detector(process):
+                failure.add_note(note)
+            raise
+        notes = _cleanup_detector(process)
+        if notes:
+            failure = DetectorError("Local detector cleanup failed. No scores were accepted.")
+            for note in notes:
+                failure.add_note(note)
+            raise failure
+        return output
 
 
 def export_corpus(dataset, prepared_texts, root, extension, *, max_files=2000, max_source_bytes=50_000_000,
