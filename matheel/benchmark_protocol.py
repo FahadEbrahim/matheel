@@ -508,22 +508,13 @@ def _optional_result_text(value, field):
     return value
 
 
-def validate_benchmark_result(report_or_payload, protocol=None, *, score_artifact_dir=None):
-    """Check a report, optionally replaying scores against caller-supplied data.
-
-    Never follow dataset paths from an imported result. Only an explicit protocol
-    with local paths supplies trusted judgments. Replay does not run the method.
-    """
-    from .leaderboard import _aggregate_leaderboard, leaderboard_payload
-
-    payload = leaderboard_payload(report_or_payload) if isinstance(report_or_payload.get("aggregate"), pd.DataFrame) else report_or_payload
-    metadata = payload.get("metadata", {})
+def _result_protocol(metadata, protocol, replay):
     frozen = protocol or metadata.get("benchmark_protocol")
     if not frozen:
         raise ValueError("Result is missing its frozen benchmark protocol.")
     validate_benchmark_protocol(frozen)
     trusted = False
-    if score_artifact_dir is not None and protocol is not None:
+    if replay and protocol is not None:
         if any("path" in entry for entry in protocol["datasets"]):
             if not all(entry.get("path") for entry in protocol["datasets"]):
                 raise ValueError("Local replay requires paths for every frozen dataset.")
@@ -534,15 +525,10 @@ def validate_benchmark_result(report_or_payload, protocol=None, *, score_artifac
             raise ValueError("Embedded protocol does not match the requested protocol.")
     if metadata.get("protocol_id") != frozen["protocol_id"]:
         raise ValueError("Result protocol identity does not match the frozen protocol.")
-    rows = pd.DataFrame(payload.get("per_dataset") or [])
-    if rows.empty:
-        raise ValueError("A benchmark result requires per-dataset scores.")
-    for frame in (rows, pd.DataFrame(payload.get("aggregate") or [])):
-        if not {"benchmark_id", "protocol_id"}.issubset(frame.columns) or not frame["benchmark_id"].eq(frozen["benchmark_id"]).all() or not frame["protocol_id"].eq(frozen["protocol_id"]).all():
-            raise ValueError("Result rows must retain their benchmark and protocol identity.")
-    required = {"algorithm_id", "algorithm_name", "dataset_name", "dataset_fingerprint", "domain", "task_family", "metric", "score", "elapsed_seconds", "sample_count", "eligible", "rank", "task_type"}
-    if not required.issubset(rows.columns):
-        raise ValueError(f"Benchmark result is missing columns: {', '.join(sorted(required - set(rows.columns)))}")
+    return frozen, trusted
+
+
+def _result_methods(rows, metadata, frozen):
     configurations = metadata.get("method_configurations") or {}
     if set(configurations) != set(rows["algorithm_id"]):
         raise ValueError("Result method identities do not match the recorded full configurations.")
@@ -552,27 +538,71 @@ def validate_benchmark_result(report_or_payload, protocol=None, *, score_artifac
     _validate_dataset_exclusion_names(configurations.values(), frozen["datasets"])
     if any(_digest(config) != identity for identity, config in configurations.items()):
         raise ValueError("Result method configuration fingerprint does not match its definition.")
-    entries = {entry["name"]: entry for entry in frozen["datasets"]}
     names = rows[["algorithm_id", "algorithm_name"]].drop_duplicates()
     if (names["algorithm_id"].duplicated().any() or names["algorithm_name"].duplicated().any()
             or not all(isinstance(name, str) and name.strip() for name in names["algorithm_name"])):
         raise ValueError("Result method IDs and display names must have a one-to-one mapping.")
     by_id = dict(names.itertuples(index=False, name=None))
+    return configurations, by_id
+
+
+def _check_score_index(metadata, entries, by_id):
     for artifact in [*metadata.get("score_artifacts", []), *metadata.get("validation_artifacts", [])]:
         filename = str(artifact.get("filename", ""))
         if Path(filename).name != filename or PureWindowsPath(filename).name != filename or not filename.endswith(".csv") or not _FINGERPRINT.fullmatch(str(artifact.get("sha256", ""))):
             raise ValueError("Invalid score artifact filename or fingerprint.")
-        if artifact.get("algorithm_id") not in configurations or artifact.get("dataset_name") not in entries:
+        if artifact.get("algorithm_id") not in by_id or artifact.get("dataset_name") not in entries:
             raise ValueError("Score artifact refers to an unknown dataset or method.")
         if (artifact.get("algorithm_name") != by_id[artifact["algorithm_id"]]
                 or artifact.get("task_family") != entries[artifact["dataset_name"]]["task_family"]):
             raise ValueError("Score artifact method name or task family does not match its result.")
+
+
+def _check_row_status(row, reason):
+    error = row.get("error")
+    if error is not None and not isinstance(error, str) and not (isinstance(error, float) and math.isnan(error)):
+        raise ValueError("Result errors must be strings or null.")
+    has_error = isinstance(error, str) and bool(error)
+    status = _optional_result_text(row.get("status"), "status")
+    reported_reason = _optional_result_text(row.get("not_applicable_reason"), "not_applicable_reason")
+    if reason:
+        if (status != "not_applicable" or reported_reason != reason
+                or row["score"] is not None and not pd.isna(row["score"])
+                or row["sample_count"] != 0 or row["elapsed_seconds"] != 0 or has_error):
+            raise ValueError("Predeclared exclusions require unscored not_applicable rows with the original reason.")
+    elif status == "not_applicable" or reported_reason:
+        raise ValueError("Not-applicable results require a predeclared method exclusion.")
+    elif status not in {None, "completed", "failed"}:
+        raise ValueError("Invalid benchmark result status.")
+    elif status == "failed" and (not has_error or row["score"] is not None and not pd.isna(row["score"])):
+        raise ValueError("Failed rows require an error and a null score.")
+    elif status == "completed" and has_error:
+        raise ValueError("Completed rows cannot contain a runtime error.")
+
+
+def _check_row_score(row, entry):
+    count = float(row["sample_count"])
+    if isinstance(row["sample_count"], bool) or not math.isfinite(count) or count < 0 or not count.is_integer():
+        raise ValueError("Result sample counts must be nonnegative integers.")
+    score = row["score"]
+    if score is not None and not pd.isna(score):
+        if isinstance(score, (str, bool)):
+            raise ValueError("Result metric scores must be numeric or null.")
+        if math.isfinite(float(score)) and not 0 <= float(score) <= 1:
+            raise ValueError("Result metric scores must be between zero and one.")
+        if math.isfinite(float(score)) and count != entry["expected_result_count"]:
+            raise ValueError("Finite metric scores require complete frozen pair/candidate coverage.")
+    if count and entry["task_family"] == "pair" and count != entry["content"]["counts"]["pairs"]:
+        raise ValueError("Result pair sample count does not match the frozen dataset.")
+    if entry["task_family"] == "retrieval" and count > entry["content"]["counts"]["queries"] * entry["content"]["counts"]["corpus"]:
+        raise ValueError("Result retrieval sample count exceeds the frozen query/corpus universe.")
+    if not math.isfinite(float(row["elapsed_seconds"])) or float(row["elapsed_seconds"]) < 0:
+        raise ValueError("Result runtime must be finite and nonnegative.")
+
+
+def _check_result_coverage(rows, entries, configurations, frozen):
     for row in rows.to_dict("records"):
         entry = entries.get(row["dataset_name"])
-        error = row.get("error")
-        if error is not None and not isinstance(error, str) and not (isinstance(error, float) and math.isnan(error)):
-            raise ValueError("Result errors must be strings or null.")
-        has_error = isinstance(error, str) and bool(error)
         if entry is None or row["domain"] != entry["domain"] or row["task_family"] != entry["task_family"] or row["dataset_fingerprint"] != entry["content"]["sha256"]:
             raise ValueError("Result dataset coverage or fingerprint does not match the protocol.")
         metrics = frozen["pair_metrics" if entry["task_family"] == "pair" else "retrieval_metrics"]
@@ -581,50 +611,19 @@ def validate_benchmark_result(report_or_payload, protocol=None, *, score_artifac
         if row["task_type"] != row["domain"]:
             raise ValueError("Result dataset category must match its domain.")
         reason = method_exclusion_reason(configurations[row["algorithm_id"]], entry)
-        status = _optional_result_text(row.get("status"), "status")
-        reported_reason = _optional_result_text(row.get("not_applicable_reason"), "not_applicable_reason")
-        if reason:
-            if (status != "not_applicable" or reported_reason != reason
-                    or row["score"] is not None and not pd.isna(row["score"])
-                    or row["sample_count"] != 0 or row["elapsed_seconds"] != 0 or has_error):
-                raise ValueError("Predeclared exclusions require unscored not_applicable rows with the original reason.")
-        elif status == "not_applicable" or reported_reason:
-            raise ValueError("Not-applicable results require a predeclared method exclusion.")
-        elif status not in {None, "completed", "failed"}:
-            raise ValueError("Invalid benchmark result status.")
-        elif status == "failed" and (not has_error or row["score"] is not None and not pd.isna(row["score"])):
-            raise ValueError("Failed rows require an error and a null score.")
-        elif status == "completed" and has_error:
-            raise ValueError("Completed rows cannot contain a runtime error.")
-        count = float(row["sample_count"])
-        if isinstance(row["sample_count"], bool) or not math.isfinite(count) or count < 0 or not count.is_integer():
-            raise ValueError("Result sample counts must be nonnegative integers.")
-        score = row["score"]
-        if score is not None and not pd.isna(score):
-            if isinstance(score, (str, bool)):
-                raise ValueError("Result metric scores must be numeric or null.")
-            if math.isfinite(float(score)) and not 0 <= float(score) <= 1:
-                raise ValueError("Result metric scores must be between zero and one.")
-            if math.isfinite(float(score)) and count != entry["expected_result_count"]:
-                raise ValueError("Finite metric scores require complete frozen pair/candidate coverage.")
-        if count and entry["task_family"] == "pair" and count != entry["content"]["counts"]["pairs"]:
-            raise ValueError("Result pair sample count does not match the frozen dataset.")
-        if entry["task_family"] == "retrieval" and count > entry["content"]["counts"]["queries"] * entry["content"]["counts"]["corpus"]:
-            raise ValueError("Result retrieval sample count exceeds the frozen query/corpus universe.")
-        if not math.isfinite(float(row["elapsed_seconds"])) or float(row["elapsed_seconds"]) < 0:
-            raise ValueError("Result runtime must be finite and nonnegative.")
-    for method_id in rows["algorithm_id"].unique():
-        found = set(zip(rows.loc[rows["algorithm_id"] == method_id, "dataset_name"], rows.loc[rows["algorithm_id"] == method_id, "metric"]))
-        required_pairs = {(entry["name"], metric) for entry in frozen["datasets"] for metric in frozen["pair_metrics" if entry["task_family"] == "pair" else "retrieval_metrics"]}
+        _check_row_status(row, reason)
+        _check_row_score(row, entry)
+    required_pairs = {(entry["name"], metric) for entry in frozen["datasets"]
+                      for metric in frozen[f"{entry['task_family']}_metrics"]}
+    for _, group in rows.groupby("algorithm_id", sort=False):
+        found = set(zip(group["dataset_name"], group["metric"]))
         if found != required_pairs:
             raise ValueError("Result is missing required method/dataset/metric rows; failed runs must retain unranked null-score rows.")
     if rows.duplicated(["algorithm_id", "dataset_name", "metric"]).any():
         raise ValueError("Result contains duplicate method/dataset/metric rows.")
-    details = {}
-    if score_artifact_dir is not None:
-        from .benchmark_replay import replay_scores
-        replay_scores(rows, metadata, frozen, Path(score_artifact_dir), trusted=trusted)
-        details["validation_level"] = "trusted_dataset_replay" if trusted else "score_replay"
+
+
+def _check_dataset_ranks(rows):
     from .leaderboard import _rank_per_dataset
     ranked = _rank_per_dataset(rows)
     keys = ["algorithm_id", "dataset_name", "metric"]
@@ -637,11 +636,15 @@ def validate_benchmark_result(report_or_payload, protocol=None, *, score_artifac
             continue
         if pd.isna(left) or pd.isna(right) or float(left) != float(right):
             raise ValueError("Per-dataset ranks do not match its scores.")
+
+
+def _check_aggregate(rows, actual, frozen):
+    from .leaderboard import _aggregate_leaderboard
+
     # Recompute scores/coverage/ranks so a partial or tampered import cannot claim eligibility.
     rows["score"] = pd.to_numeric(rows["score"], errors="coerce")
     rows.loc[~rows["score"].map(math.isfinite), "score"] = float("nan")
     expected = _aggregate_leaderboard(rows, config={"strict_coverage": True, "datasets": frozen["datasets"]})
-    actual = pd.DataFrame(payload.get("aggregate") or [])
     keys = ["domain", "task_family", "algorithm_id", "algorithm_name", "metric"]
     if actual.empty or not set(keys + ["eligible", "complete_coverage", "mean_score", "median_score", "rank", "dataset_count", "expected_dataset_count", "coverage", "sample_count", "elapsed_seconds"]).issubset(actual.columns) or actual.duplicated(keys).any():
         raise ValueError("Result aggregate is missing or invalid.")
@@ -661,5 +664,40 @@ def validate_benchmark_result(report_or_payload, protocol=None, *, score_artifac
                 right = _optional_result_text(row.get(column + "_actual"), column)
                 if left != right:
                     raise ValueError("Result aggregate status does not match declared applicability and coverage.")
+    return int(expected["eligible"].sum())
+
+
+def validate_benchmark_result(report_or_payload, protocol=None, *, score_artifact_dir=None):
+    """Check a report, optionally replaying scores against caller-supplied data.
+
+    Never follow dataset paths from an imported result. Only an explicit protocol
+    with local paths supplies trusted judgments. Replay does not run the method.
+    """
+    from .leaderboard import leaderboard_payload
+
+    payload = leaderboard_payload(report_or_payload) if isinstance(report_or_payload.get("aggregate"), pd.DataFrame) else report_or_payload
+    metadata = payload.get("metadata", {})
+    frozen, trusted = _result_protocol(metadata, protocol, score_artifact_dir is not None)
+    actual = pd.DataFrame(payload.get("aggregate") or [])
+    rows = pd.DataFrame(payload.get("per_dataset") or [])
+    if rows.empty:
+        raise ValueError("A benchmark result requires per-dataset scores.")
+    for frame in (rows, actual):
+        if not {"benchmark_id", "protocol_id"}.issubset(frame.columns) or not frame["benchmark_id"].eq(frozen["benchmark_id"]).all() or not frame["protocol_id"].eq(frozen["protocol_id"]).all():
+            raise ValueError("Result rows must retain their benchmark and protocol identity.")
+    required = {"algorithm_id", "algorithm_name", "dataset_name", "dataset_fingerprint", "domain", "task_family", "metric", "score", "elapsed_seconds", "sample_count", "eligible", "rank", "task_type"}
+    if not required.issubset(rows.columns):
+        raise ValueError(f"Benchmark result is missing columns: {', '.join(sorted(required - set(rows.columns)))}")
+    entries = {entry["name"]: entry for entry in frozen["datasets"]}
+    configurations, by_id = _result_methods(rows, metadata, frozen)
+    _check_score_index(metadata, entries, by_id)
+    _check_result_coverage(rows, entries, configurations, frozen)
+    details = {}
+    if score_artifact_dir is not None:
+        from .benchmark_replay import replay_scores
+        replay_scores(rows, metadata, frozen, Path(score_artifact_dir), trusted=trusted)
+        details["validation_level"] = "trusted_dataset_replay" if trusted else "score_replay"
+    _check_dataset_ranks(rows)
+    eligible = _check_aggregate(rows, actual, frozen)
     return {"valid": True, **details, "protocol_id": frozen["protocol_id"], "benchmark_id": frozen["benchmark_id"],
-            "methods": int(rows["algorithm_id"].nunique()), "eligible_rows": int(expected["eligible"].sum())}
+            "methods": int(rows["algorithm_id"].nunique()), "eligible_rows": eligible}

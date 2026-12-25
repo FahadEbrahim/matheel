@@ -99,6 +99,55 @@ def _source_hashes(metadata, required, optional=()):
     return selected
 
 
+def _task_metadata(dataset, adapter, options, name):
+    """Validate task rows and return the canonical name, source hashes and scope fields."""
+    metadata = dataset.metadata
+    split = options.get("split")
+    if adapter == "similcode_pair":
+        languages = _check_similcode(dataset.pairs, options["language"], options["label_view"])
+        hashes = _source_hashes(metadata, ("metadata.csv", "tipos_clon.csv"))
+        return name, hashes, {"label_view": options["label_view"], "languages": languages}
+    if adapter == "codexglue_bcb_pair":
+        if not dataset.pairs["split"].eq(split).all():
+            raise ValueError("CodeXGLUE pairs do not match the requested split.")
+        hashes = _source_hashes(metadata, ("data.jsonl", f"{_SPLITS[split]}.txt"),
+                                [f"{part}.txt" for part in _SPLITS.values()])
+        return f"{name}_{split}", hashes, {}
+    if adapter == "poj104_retrieval":
+        hashes = _source_hashes(metadata, (), _poj_filenames(split))
+        if len(hashes) != 1:
+            raise ValueError("Expected one POJ-104 source digest for the requested split.")
+        return f"{name}_{split}", hashes, {"input_format": next(iter(hashes)).rsplit(".", 1)[1]}
+
+    source, target = options["source_language"], options["target_language"]
+    if {source, target} != {"java", "python"} or metadata.get("exclude_self_matches", False) is not False:
+        raise ValueError("Invalid XLCoST direction or self-exclusion policy.")
+    for frame, language in ((dataset.queries, source), (dataset.corpus, target)):
+        if "language" not in frame or not frame["language"].eq(language).all():
+            raise ValueError("XLCoST rows do not match the requested language direction.")
+    hashes = _source_hashes(metadata, (split,), _SPLITS)
+    return f"{name}_{source}_{target}_{split}", hashes, {
+        "source_language": source, "target_language": target,
+        "languages": [source, target], "direction": f"{source}_to_{target}",
+    }
+
+
+def _public_counts(metadata, adapter, split):
+    counts = {}
+    field = {"similcode_pair": "complete_source_case_count", "codexglue_bcb_pair": "duplicate_ordered_pairs",
+             "poj104_retrieval": "problem_count"}.get(adapter)
+    if field and type(metadata.get(field)) is int and metadata[field] >= 0:
+        counts[field] = metadata[field]
+    if adapter in {"codexglue_bcb_pair", "poj104_retrieval"} and isinstance(metadata.get("official_split_dimensions"), bool):
+        counts["official_split_dimensions"] = metadata["official_split_dimensions"]
+    overlap = {"codexglue_bcb_pair": "shared_methods_by_partition",
+               "xlcost_retrieval": "problem_overlap_by_partition"}.get(adapter)
+    if overlap and isinstance(metadata.get(overlap), dict):
+        counts[overlap] = {key: count for key, count in metadata[overlap].items()
+                           if key in _SPLITS and key != split and type(count) is int and count >= 0}
+    return counts
+
+
 def _public_dataset_metadata(dataset, adapter, options):
     """Check the selected task before scoring and explicitly project its publishable fields."""
     metadata = dataset.metadata
@@ -118,42 +167,8 @@ def _public_dataset_metadata(dataset, adapter, options):
         _check_ids(dataset.queries["query_id"], "query_id")
         _check_ids(dataset.corpus["document_id"], "document_id")
 
-    overlap_key = None
-    counts = ()
-    name = entry.name
-    if adapter == "similcode_pair":
-        scope["label_view"] = options["label_view"]
-        scope["languages"] = _check_similcode(dataset.pairs, options["language"], options["label_view"])
-        hashes = _source_hashes(metadata, ("metadata.csv", "tipos_clon.csv"))
-        counts = ("complete_source_case_count",)
-    elif adapter == "codexglue_bcb_pair":
-        if not dataset.pairs["split"].eq(split).all():
-            raise ValueError("CodeXGLUE pairs do not match the requested split.")
-        name = f"{name}_{split}"
-        hashes = _source_hashes(metadata, ("data.jsonl", f"{_SPLITS[split]}.txt"),
-                                [f"{part}.txt" for part in _SPLITS.values()])
-        counts = ("duplicate_ordered_pairs",)
-        overlap_key = "shared_methods_by_partition"
-    elif adapter == "poj104_retrieval":
-        name = f"{name}_{split}"
-        hashes = _source_hashes(metadata, (), _poj_filenames(split))
-        if len(hashes) != 1:
-            raise ValueError("Expected one POJ-104 source digest for the requested split.")
-        scope["input_format"] = next(iter(hashes)).rsplit(".", 1)[1]
-        counts = ("problem_count",)
-    else:
-        source, target = options["source_language"], options["target_language"]
-        if {source, target} != {"java", "python"} or metadata.get("exclude_self_matches", False) is not False:
-            raise ValueError("Invalid XLCoST direction or self-exclusion policy.")
-        for frame, language in ((dataset.queries, source), (dataset.corpus, target)):
-            if "language" not in frame or not frame["language"].eq(language).all():
-                raise ValueError("XLCoST rows do not match the requested language direction.")
-        scope.update(source_language=source, target_language=target,
-                     languages=[source, target], direction=f"{source}_to_{target}")
-        name = f"{name}_{source}_{target}_{split}"
-        hashes = _source_hashes(metadata, (split,), _SPLITS)
-        overlap_key = "problem_overlap_by_partition"
-
+    name, hashes, task_fields = _task_metadata(dataset, adapter, options, entry.name)
+    scope.update(task_fields)
     for field, expected in scope.items():
         actual = metadata.get(field)
         if actual != expected or type(actual) is not type(expected):
@@ -164,14 +179,7 @@ def _public_dataset_metadata(dataset, adapter, options):
     for field, value in (("name", name), ("license", entry.license), ("source_url", entry.source_url)):
         if metadata.get(field) == value:
             scope[field] = value
-    for field in counts:
-        if type(metadata.get(field)) is int and metadata[field] >= 0:
-            scope[field] = metadata[field]
-    if adapter in {"codexglue_bcb_pair", "poj104_retrieval"} and isinstance(metadata.get("official_split_dimensions"), bool):
-        scope["official_split_dimensions"] = metadata["official_split_dimensions"]
-    if overlap_key and isinstance(metadata.get(overlap_key), dict):
-        scope[overlap_key] = {key: count for key, count in metadata[overlap_key].items()
-                              if key in _SPLITS and key != split and type(count) is int and count >= 0}
+    scope.update(_public_counts(metadata, adapter, split))
     return scope
 
 
@@ -337,6 +345,27 @@ def _retrieval_results(dataset, output, batch_size, k):
     return [{"name": "character_tfidf_cosine", "configuration": configuration, "metrics": metrics}], [score_path, per_query_path]
 
 
+def _scope_options(adapter, split, source_revision, language, source_language, target_language, label_view):
+    """Normalize the same selection for raw adapters and prepared dataset checks."""
+    options = {"split": _split_name(split)}
+    if source_revision is not None:
+        options["source_revision"] = source_revision
+    if adapter == "similcode_pair":
+        if options["split"] != "test":
+            raise ValueError("SimilCode does not have separate training or validation splits.")
+        options.update(language=_similcode_language(language), label_view=label_view)
+    elif language is not None and not (adapter == "codexglue_bcb_pair" and str(language).strip().lower() == "java"):
+        raise ValueError(f"{adapter} does not support this language selection.")
+    if adapter == "xlcost_retrieval":
+        options.update(source_language=str(source_language).strip().lower(),
+                       target_language=str(target_language).strip().lower())
+    elif (source_language, target_language) != ("java", "python"):
+        raise ValueError("Only XLCoST supports a source and target language direction.")
+    if adapter != "similcode_pair" and label_view != "related":
+        raise ValueError("Only SimilCode supports a label_view selection.")
+    return options
+
+
 def run_similarity_benchmark(adapter, source, output_dir, *, split="test", source_revision=None,
                              language=None, source_language="java", target_language="python", label_view="related",
                              threshold=0.5, batch_size=32, k=10, expected_dataset_sha256=None):
@@ -358,23 +387,7 @@ def run_similarity_benchmark(adapter, source, output_dir, *, split="test", sourc
     if not math.isfinite(threshold) or not 0 <= threshold <= 1:
         raise ValueError("threshold must lie in [0, 1].")
     is_pair = adapter in _PAIR_COLUMNS
-    is_similcode = adapter == "similcode_pair"
-    options = {"split": _split_name(split)}
-    if source_revision is not None:
-        options["source_revision"] = source_revision
-    if is_similcode:
-        if options["split"] != "test":
-            raise ValueError("SimilCode does not have separate training or validation splits.")
-        options.update(language=_similcode_language(language), label_view=label_view)
-    elif language is not None and not (adapter == "codexglue_bcb_pair" and str(language).strip().lower() == "java"):
-        raise ValueError(f"{adapter} does not support this language selection.")
-    if adapter == "xlcost_retrieval":
-        options.update(source_language=str(source_language).strip().lower(),
-                       target_language=str(target_language).strip().lower())
-    elif (source_language, target_language) != ("java", "python"):
-        raise ValueError("Only XLCoST supports a source and target language direction.")
-    if not is_similcode and label_view != "related":
-        raise ValueError("Only SimilCode supports a label_view selection.")
+    options = _scope_options(adapter, split, source_revision, language, source_language, target_language, label_view)
     output = Path(output_dir).resolve()
     dataset, metadata, fingerprint = _prepare_similarity_dataset(
         adapter, source, output / "dataset", options, expected_dataset_sha256,
@@ -387,7 +400,7 @@ def run_similarity_benchmark(adapter, source, output_dir, *, split="test", sourc
     with TemporaryDirectory(prefix=".results-", dir=output) as temp:
         staged = Path(temp)
         if is_pair:
-            results, paths = _pair_results(dataset, staged, threshold, max(1024, batch_size), is_similcode)
+            results, paths = _pair_results(dataset, staged, threshold, max(1024, batch_size), adapter == "similcode_pair")
         else:
             results, paths = _retrieval_results(dataset, staged, batch_size, k)
         package_versions = ["numpy", "pandas", "rapidfuzz"] if is_pair else ["numpy", "pandas", "scikit-learn", "scipy"]
