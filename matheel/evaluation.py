@@ -49,6 +49,8 @@ def _dataset_scorer(
 
     if algorithm is not None:
         algorithm = resolve_pair_algorithm(algorithm)
+    # Plain scorer callbacks historically received the source text unchanged.
+    if algorithm is not None or str(options.get("preprocess_mode")).strip().lower() in {"raw", "trimmed"}:
         texts = _preprocess_algorithm_texts(texts, options)
     inputs = ScoringInputs(dataset, texts, opaque_ids)
     with inputs.prepare(algorithm, dataset, texts, algorithm_options) as context:
@@ -303,7 +305,8 @@ def _prepare_builtin_scoring_context(
         nonsemantic_options = dict(options)
         nonsemantic_options.update(
             {
-                "preprocess_mode": "none",
+                # The texts are already prepared. Legacy "none" would trim raw inputs.
+                "preprocess_mode": "raw",
                 "chunking_method": chunking_method,
                 "chunk_aggregation": chunk_aggregation,
                 "feature_weights": nonsemantic_weights,

@@ -62,6 +62,12 @@ from .visualization import (
     write_scored_pair_explanation,
 )
 
+_PREPROCESS_HELP = (
+    "All modes normalize line endings to LF. Raw preserves other whitespace. "
+    "Trimmed (legacy none) removes trailing whitespace per line and trims the snippet."
+)
+
+
 @click.group()
 @click.version_option(version=__version__, prog_name="matheel")
 def main():
@@ -1230,7 +1236,7 @@ def benchmark_registry_compare_command(registry_file, run_ids, output_path, outp
     type=click.Choice(available_preprocess_modes()),
     default='none',
     show_default=True,
-    help='Preprocess code before scoring.',
+    help=_PREPROCESS_HELP,
 )
 @click.option(
     '--chunking-method',
@@ -1723,6 +1729,7 @@ def compare_suite(
     type=click.Choice(available_preprocess_modes()),
     default="none",
     show_default=True,
+    help=_PREPROCESS_HELP,
 )
 @click.option("--code-language", default="python", show_default=True)
 @click.option(
@@ -1961,6 +1968,7 @@ def evaluate_pairs(
     type=click.Choice(available_preprocess_modes()),
     default="none",
     show_default=True,
+    help=_PREPROCESS_HELP,
 )
 @click.option("--code-language", default="python", show_default=True)
 @click.option(

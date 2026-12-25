@@ -135,6 +135,9 @@ def test_similcode_both_methods_keep_research_slices_and_hide_private_fields(tmp
     output = tmp_path / "run"
     report = run_similarity_benchmark("similcode_pair", similcode, output, language="CS")
     _assert_public_report(output, report)
+    assert {item["name"]: item["configuration"]["preprocess_mode"] for item in report["results"]} == {
+        "levenshtein": "raw", "winnowing": "trimmed",
+    }
     assert report["dataset"]["languages"] == ["csharp"]
     scores = pd.read_csv(output / "scores.csv.gz")
     assert set(scores["method"]) == {"levenshtein", "winnowing"}

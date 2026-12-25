@@ -847,6 +847,31 @@ def _scoring_handler_kwargs():
     }
 
 
+@pytest.mark.parametrize("mode,prepared,score", [
+    ("raw", b"  abc   \n", "0.3333"),
+    ("trimmed", b"abc", "1.0000"),
+])
+def test_pair_preprocessing_matches_python_and_cli(mode, prepared, score, monkeypatch):
+    from matheel import similarity
+
+    seen = []
+    prepare = similarity.prepare_code
+
+    def capture(*args, **kwargs):
+        result = prepare(*args, **kwargs)
+        seen.append(result.encode())
+        return result
+
+    monkeypatch.setattr(similarity, "prepare_code", capture)
+    assert mode in gradio_app.PREPROCESSING_UI_CHOICES
+    controls = _scoring_handler_kwargs()
+    controls.update(selected_features=["Levenshtein"], selected_preparation=["Preprocessing"],
+                    preprocess_mode=mode, levenshtein_weight=1.0)
+    summary = gradio_app.calculate_similarity_gradio("  abc   \r\n", "abc", **controls, progress=None)
+    assert seen == [prepared, b"abc"]
+    assert score in summary
+
+
 def test_pair_api_runs_lcs_with_legacy_inputs_and_appended_weights():
     options = _scoring_handler_kwargs()
     options["selected_features"] = [lexical_metric_metadata("lcs")["label"]]

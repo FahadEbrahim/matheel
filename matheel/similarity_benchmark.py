@@ -217,16 +217,18 @@ def _pair_results(dataset, output, threshold, batch_size, is_similcode):
                 # The threshold is inclusive. Retain source pair ordering and release labels.
                 counts[(0 if label else 1) if score >= threshold else (3 if label else 2)] += 1
                 writer.writerow(("levenshtein", left, right, label, *details, score))
-        results.append({"name": "levenshtein", "configuration": {"preprocess_mode": "none", "weights": [1, 1, 1]},
+        results.append({"name": "levenshtein", "configuration": {"preprocess_mode": "raw", "weights": [1, 1, 1]},
                         "metrics": _threshold_metrics(threshold, *counts)})
         if is_similcode:
-            other = score_pair_dataset(dataset, similarity_options={"feature_weights": {"winnowing": 1.0}})
+            other = score_pair_dataset(dataset, similarity_options={
+                "feature_weights": {"winnowing": 1.0}, "preprocess_mode": "trimmed",
+            })
             for row in other[names[1:]].itertuples(index=False, name=None):
                 writer.writerow(("winnowing", *row))
             labels = other["label"].astype(bool)
             match = other["similarity_score"].ge(threshold)
             counts = [int(mask.sum()) for mask in (match & labels, match & ~labels, ~match & ~labels, ~match & labels)]
-            results.append({"name": "winnowing", "configuration": {"preprocess_mode": "none", "kgram": 5, "window": 4},
+            results.append({"name": "winnowing", "configuration": {"preprocess_mode": "trimmed", "kgram": 5, "window": 4},
                             "metrics": _threshold_metrics(threshold, *counts)})
     paths = [score_path]
     if is_similcode:
@@ -329,7 +331,8 @@ def _retrieval_results(dataset, output, batch_size, k):
     metrics = {key: value / len(queries) for key, value in totals.items()}
     metrics.update(k=k, query_count=len(queries), relevant_count=relevant_total,
                    candidate_count=len(corpus), scored_comparisons=comparisons, retained_score_rows=retained)
-    configuration = {**_TFIDF_OPTIONS, "fit_scope": "fixed unlabeled target corpus", "batch_size": batch_size,
+    configuration = {**_TFIDF_OPTIONS, "preprocess_mode": "raw",
+                     "fit_scope": "fixed unlabeled target corpus", "batch_size": batch_size,
                      "tie_break": "ascending document ID", "exclude_self_matches": exclude_self}
     return [{"name": "character_tfidf_cosine", "configuration": configuration, "metrics": metrics}], [score_path, per_query_path]
 
@@ -400,6 +403,7 @@ def run_similarity_benchmark(adapter, source, output_dir, *, split="test", sourc
             "runtime": {"python": platform.python_version(), **{name: version(name) for name in package_versions}},
             "implementation_sha256": {name: _hash(Path(__file__).with_name(name)) for name in (
                 "similarity_benchmark.py", "similarity_datasets.py", "datasets.py", "evaluation.py", "similarity.py",
+                "preprocessing.py",
             )},
             "results": results,
             "artifacts": {path.name: {"sha256": _hash(path), "bytes": path.stat().st_size} for path in paths},
