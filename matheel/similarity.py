@@ -2,6 +2,8 @@ import hashlib
 import math
 import os
 import posixpath
+import re
+import warnings
 import zipfile
 from itertools import combinations
 
@@ -50,7 +52,9 @@ from .vectors import (
 
 DEFAULT_MODEL_NAME = "huggingface/CodeBERTa-small-v1"
 RESULT_COLUMNS = ["file_name_1", "file_name_2", "similarity_score"]
-LEXICAL_TOKENIZERS = ("raw", "parser")
+LEXICAL_TOKENIZERS = ("raw", "parser", "raw-v2")
+# Keep Unicode words and decimal runs intact, then capture every other non-space character.
+_RAW_V2_TOKEN_RE = re.compile(r"[^\W\d]\w*|\d+|\S")
 DEFAULT_ARCHIVE_MAX_MEMBERS = 10_000
 DEFAULT_ARCHIVE_MAX_MEMBER_BYTES = 16 * 1024 * 1024
 DEFAULT_ARCHIVE_MAX_TOTAL_BYTES = 256 * 1024 * 1024
@@ -652,7 +656,17 @@ def tokenize_for_lexical_matching(code, lexical_tokenizer="raw", code_language=N
     selected = normalize_lexical_tokenizer(lexical_tokenizer)
     if selected == "parser":
         return parser_tokenize_for_code_metrics(code, code_language)
-    return tokenize_for_code_metrics(code)
+    if selected == "raw-v2":
+        return _RAW_V2_TOKEN_RE.findall(code or "")
+    tokens = tokenize_for_code_metrics(code)
+    if not tokens and (code or "").strip():
+        warnings.warn(
+            "The raw lexical tokenizer produced no tokens for nonblank input. "
+            "Two empty streams score 1.0. Use lexical_tokenizer='raw-v2' for Unicode identifiers.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+    return tokens
 
 
 def _winnowing_fingerprints(tokens, kgram_size=5, window_size=4):

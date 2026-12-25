@@ -35,7 +35,7 @@ Preprocessing is intentionally text-first. It uses language-specific comment and
 | RapidFuzz distance features, including `levenshtein`, `lcs`, and `jaro_winkler` | Compare characters in the prepared strings directly. |
 | `rapidfuzz_ratio`, `rapidfuzz_partial_ratio`, `rapidfuzz_wratio`, `rapidfuzz_qratio` | Use RapidFuzz matching on the prepared strings. |
 | `rapidfuzz_*token*` fuzzy ratios | Use RapidFuzz whitespace-separated words; unaffected by `lexical_tokenizer`. |
-| `winnowing` | Uses Matheel's code-token regex by default, or tree-sitter leaf node types with `lexical_tokenizer="parser"`. |
+| `winnowing` | Uses the original `raw` regex by default, the Unicode-aware `raw-v2` regex, or tree-sitter leaf node types with `parser`. |
 | `gst` | Uses the same lexical tokenizer selection as Winnowing. |
 | `crystalbleu` | Uses the same code-token regex, then builds n-grams and discounts frequent n-grams. |
 | `ruby` with `ruby_mode=ngram` | Uses the same code-token regex. |
@@ -50,11 +50,17 @@ The shared code-token regex recognizes identifiers, numbers, and punctuation. It
 
 See [Lexical metrics](lexical.md) for the full feature catalog. `lcs` is character-based; selecting `lexical_tokenizer="parser"` changes only Winnowing and GST.
 
+## Unicode identifiers
+
+Use `lexical_tokenizer="raw-v2"` in Python or `--lexical-tokenizer raw-v2` in the CLI for Winnowing and GST. This option groups Unicode word characters in identifiers, preserves decimal runs and keeps every other non-whitespace character as a token. It preserves spelling, so combining marks can form separate tokens. It leaves the code metrics and preprocessing rules unchanged.
+
+The default `raw` recognizes ASCII identifiers and can drop letters in other scripts. It warns when nonblank text produces no tokens. For example, `返還` and `مرحبا` both become empty under `raw` and score 1.0. They score 0.0 under `raw-v2`. Two genuinely blank inputs still score 1.0 under either option. Record the tokenizer when comparing results.
+
 ## Parser-Derived Lexical Tokens
 
 Set `lexical_tokenizer="parser"` in Python or `--lexical-tokenizer parser` in the CLI to use parser-derived leaf node types for `winnowing` and `gst`. The default is `raw`, preserving the regex token stream used in earlier Matheel releases.
 
-Parser-derived lexical tokens make the lexical baselines less sensitive to identifier renaming. They still compare ordered token streams; they are not full AST or data-flow comparisons.
+Parser-derived lexical tokens make the lexical baselines less sensitive to identifier renaming. They compare ordered token streams. If a parser is unavailable, Matheel raises an error. Select `raw-v2` explicitly to run without a parser.
 
 ## Limitations
 
