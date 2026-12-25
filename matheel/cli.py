@@ -546,7 +546,7 @@ def datasets_list(task, output_format):
 @click.option("--task-type", help="Filter by dataset domain, such as code_clone.")
 @click.option("--format", "output_format", type=click.Choice(("text", "json")), default="text")
 def datasets_catalog(task_type, output_format):
-    """List datasets with their domain, access method, and source."""
+    """List datasets with their domain, access method, source, and supported tasks."""
     try:
         entries = registered_datasets(task_type=task_type)
     except ValueError as exc:
@@ -555,7 +555,9 @@ def datasets_catalog(task_type, output_format):
         _echo_json([asdict(entry) for entry in entries])
         return
     for entry in entries:
-        click.echo(f"{entry.name}\t{entry.task_type}\t{entry.dataset_kind}\t{entry.access}\t{entry.source_url}")
+        families = ",".join(entry.task_families)
+        pilot = "\tpilot" if entry.pilot else ""
+        click.echo(f"{entry.name}\t{entry.task_type}\t{entry.dataset_kind}\t{entry.access}\t{entry.source_url}\t{families}{pilot}")
 
 
 @datasets_cli.command(name="validate")
@@ -581,23 +583,28 @@ def datasets_catalog(task_type, output_format):
 @click.option("--basename", default="dataset_validation", show_default=True, help="Report artifact filename stem.")
 def datasets_validate(dataset_path, kind, output_format, output_dir, basename):
     """Validate a normalized pair or retrieval dataset."""
-    dataset_kind = _dataset_kind_from_path(dataset_path, kind)
     if output_dir is not None:
         report, artifacts = write_dataset_validation_report(
             dataset_path,
             output_dir,
-            kind=dataset_kind,
+            kind=kind,
             basename=basename,
         )
         _echo_dataset_validation_report_summary(
             _dataset_validation_cli_summary(report, artifacts),
             output_format,
         )
+        if report["error_count"]:
+            raise click.exceptions.Exit(1)
         return
-    if dataset_kind == "pair":
-        summary = _pair_dataset_summary(load_pair_dataset(dataset_path))
-    else:
-        summary = _retrieval_dataset_summary(load_retrieval_dataset(dataset_path))
+    dataset_kind = _dataset_kind_from_path(dataset_path, kind)
+    try:
+        if dataset_kind == "pair":
+            summary = _pair_dataset_summary(load_pair_dataset(dataset_path))
+        else:
+            summary = _retrieval_dataset_summary(load_retrieval_dataset(dataset_path))
+    except (ValueError, OSError) as exc:
+        raise click.ClickException(str(exc)) from exc
     _echo_dataset_summary(summary, output_format)
 
 

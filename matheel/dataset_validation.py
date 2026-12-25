@@ -11,6 +11,7 @@ from .datasets import (
     _normalize_id,
     _normalize_nonnegative_relevance,
     _normalize_relative_file_path,
+    _read_csv_lossless,
     normalize_dataset_task_type,
 )
 
@@ -164,9 +165,20 @@ def _inspect_pair_dataset(root, metadata, counts, issues):
         "duplicate_pairs",
         "pairs.csv contains duplicate pair rows.",
     )
-    if "label" in pairs.columns:
+    if "label" not in pairs:
+        # The missing_columns issue was recorded when the manifest was read.
+        counts.update(valid_pair_labels=0, invalid_pair_labels=0, missing_pair_labels=len(pairs),
+                      positive_pairs=0, negative_pairs=0)
+    else:
         labels = pairs["label"]
-        missing_labels = sum(not _has_manifest_value(value) for value in labels.tolist())
+        normalized_labels = labels.map(_coerce_binary_label)
+        # A failed conversion can become NaN when valid numbers share the column.
+        missing = labels.str.strip().eq("") | labels.isna()
+        missing_labels = int(missing.sum())
+        invalid_count = int((normalized_labels.isna() & ~missing).sum())
+        valid_count = int(normalized_labels.count())
+        counts.update(valid_pair_labels=valid_count, invalid_pair_labels=invalid_count,
+                      missing_pair_labels=missing_labels)
         if missing_labels:
             _add_issue(
                 issues,
@@ -175,11 +187,6 @@ def _inspect_pair_dataset(root, metadata, counts, issues):
                 "pairs.csv contains missing label values.",
                 missing_labels,
             )
-        normalized_labels = labels.map(_coerce_binary_label)
-        invalid_count = sum(
-            value is None and _has_manifest_value(raw)
-            for raw, value in zip(labels.tolist(), normalized_labels.tolist())
-        )
         if invalid_count:
             _add_issue(
                 issues,
@@ -188,12 +195,11 @@ def _inspect_pair_dataset(root, metadata, counts, issues):
                 "pairs.csv labels must be binary values.",
                 invalid_count,
             )
-        valid_labels = normalized_labels.dropna().astype(int)
-        positive_count = int(valid_labels.sum())
-        negative_count = int(len(valid_labels) - positive_count)
+        positive_count = int(normalized_labels.eq(1).sum())
+        negative_count = valid_count - positive_count
         counts["positive_pairs"] = positive_count
         counts["negative_pairs"] = negative_count
-        if len(valid_labels) and (positive_count == 0 or negative_count == 0):
+        if valid_count and (positive_count == 0 or negative_count == 0):
             _add_issue(
                 issues,
                 "warning",
@@ -321,6 +327,9 @@ def _read_metadata(root, issues):
     except json.JSONDecodeError as exc:
         _add_issue(issues, "error", "invalid_metadata_json", f"metadata.json is not valid JSON: {exc.msg}.")
         return {}
+    except (OSError, UnicodeDecodeError) as exc:
+        _add_issue(issues, "error", "invalid_metadata", f"metadata.json could not be read: {exc}.")
+        return {}
     if not isinstance(payload, dict):
         _add_issue(issues, "error", "invalid_metadata", "metadata.json must contain a JSON object.")
         return {}
@@ -391,7 +400,7 @@ def _read_csv_manifest(root, filename, required_columns, issues):
         )
         return None
     try:
-        frame = pd.read_csv(path, dtype=str, keep_default_na=False, na_filter=False)
+        frame = _read_csv_lossless(path)
     except pd.errors.EmptyDataError:
         expected = ", ".join(required_columns)
         _add_issue(
@@ -564,8 +573,6 @@ def _add_duplicate_issue(frame, columns, issues, code, message, severity="warnin
 
 
 def _coerce_binary_label(value):
-    if not _has_manifest_value(value):
-        return None
     try:
         return _normalize_binary_label(value)
     except ValueError:

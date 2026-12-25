@@ -62,6 +62,8 @@ class DatasetRegistryEntry:
     access: str
     citation: str = ""
     notes: str = ""
+    task_families: tuple[str, ...] = ()
+    pilot: bool = False
 
 
 @dataclass(frozen=True)
@@ -120,22 +122,41 @@ def available_dataset_kinds():
 
 
 def registered_datasets(task_type=None, dataset_kind=None):
-    entries = tuple(_DATASET_REGISTRY[name] for name in sorted(_DATASET_REGISTRY))
+    """List each named dataset once, including all protocols supported by its preset."""
+    names = _DATASET_REGISTRY.keys() | _DATASET_PRESETS.keys()
+    entries = tuple(get_dataset_entry(name) for name in sorted(names))
     if task_type is not None:
         requested_task = normalize_dataset_task_type(task_type)
         entries = tuple(entry for entry in entries if entry.task_type == requested_task)
     if dataset_kind is not None:
         requested_kind = _normalize_choice(dataset_kind, DATASET_CATALOG_KINDS, "dataset_kind")
-        entries = tuple(entry for entry in entries if entry.dataset_kind == requested_kind)
+        family = "pair" if requested_kind == "pair_classification" else requested_kind
+        entries = tuple(entry for entry in entries if family in entry.task_families)
     return entries
 
 
 def get_dataset_entry(name):
     key = _normalize_name(name)
-    try:
+    if key in _DATASET_REGISTRY:
         return _DATASET_REGISTRY[key]
-    except KeyError as exc:
-        raise KeyError(f"Unknown registered dataset: {name}") from exc
+    if key not in _DATASET_PRESETS:
+        raise KeyError(f"Unknown registered dataset: {name}")
+    # Project public fields at lookup time. Never expose a preset's local path,
+    # credentials, or resolver options, and keep preset overrides visible.
+    preset = _DATASET_PRESETS[key]
+    families = preset["task_families"]
+    return DatasetRegistryEntry(
+        name=key,
+        task_type=dataset_task_type(preset),
+        dataset_kind="pair_classification" if families[0] == "pair" else "retrieval",
+        task_families=families,
+        languages=tuple(preset.get("languages") or ()),
+        license=preset.get("license") or "unknown",
+        source_url=preset.get("source_url") or preset.get("url") or "",
+        access="download" if preset.get("source") in _STAGED_REMOTE_SOURCES else "manual",
+        citation=preset.get("citation") or "",
+        notes=preset.get("notes") or "",
+    )
 
 
 def register_dataset_entry(
@@ -149,14 +170,19 @@ def register_dataset_entry(
     citation="",
     notes="",
     overwrite=False,
+    *,
+    pilot=False,
 ):
     key = _normalize_name(name)
     if key in _DATASET_REGISTRY and not overwrite:
         raise ValueError(f"Dataset registry entry already exists: {key}")
+    kind = _normalize_choice(dataset_kind, DATASET_CATALOG_KINDS, "dataset_kind")
     entry = DatasetRegistryEntry(
         name=key,
         task_type=normalize_dataset_task_type(task_type),
-        dataset_kind=_normalize_choice(dataset_kind, DATASET_CATALOG_KINDS, "dataset_kind"),
+        dataset_kind=kind,
+        task_families=("pair" if kind == "pair_classification" else kind,),
+        pilot=pilot,
         languages=tuple(str(language).strip().lower() for language in (languages or ()) if str(language).strip()),
         license=str(license or "unknown").strip() or "unknown",
         source_url=str(source_url or "").strip(),
@@ -3267,6 +3293,7 @@ def register_default_dataset_presets(overwrite=False):
             "task_type": "plagiarism",
             "source": "zenodo",
             "identifier": "7433031",
+            "languages": ("cpp", "java"),
             "retrieval_adapter": "soco14_retrieval",
             "adapter_options": {"language": "cpp"},
             "task_families": ("retrieval",),
@@ -3281,6 +3308,8 @@ def register_default_dataset_presets(overwrite=False):
             "task_type": "plagiarism",
             "source": "github",
             "identifier": "oscarkarnalim/sourcecodeplagiarismdataset",
+            "languages": ("java",),
+            "license": "Apache-2.0",
             "revision": "master",
             "adapter": "irplag_pair",
             "retrieval_adapter": "irplag_retrieval",
@@ -3296,6 +3325,8 @@ def register_default_dataset_presets(overwrite=False):
             "task_type": "plagiarism",
             "source": "zenodo",
             "identifier": "7332790",
+            "languages": ("java",),
+            "license": "CC-BY-4.0",
             "adapter": "conplag_pair",
             "task_families": ("pair",),
             "url": "https://zenodo.org/records/7332790",
@@ -3309,6 +3340,8 @@ def register_default_dataset_presets(overwrite=False):
             "task_type": "plagiarism",
             "source": "github",
             "identifier": "humsha/IPCA",
+            "languages": ("cpp",),
+            "license": "GPL-3.0",
             "revision": "main",
             "adapter": "ipca_pair",
             "task_families": ("pair",),
@@ -3323,6 +3356,8 @@ def register_default_dataset_presets(overwrite=False):
             "task_type": "plagiarism",
             "source": "kaggle",
             "identifier": "ehsankhani/student-code-similarity-and-plagiarism-labels",
+            "languages": ("python",),
+            "license": "MIT",
             "adapter": "student_code_similarity_pair",
             "task_families": ("pair",),
             "url": "https://www.kaggle.com/datasets/ehsankhani/student-code-similarity-and-plagiarism-labels",
@@ -3336,6 +3371,8 @@ def register_default_dataset_presets(overwrite=False):
             "task_type": "plagiarism",
             "source": "zenodo",
             "identifier": "19115559",
+            "languages": ("java",),
+            "license": "CC-BY-4.0",
             "adapter": "criminal_minds_pair",
             "task_families": ("pair",),
             "url": "https://zenodo.org/records/19115559",
@@ -3352,7 +3389,7 @@ register_dataset_entry(
     "bigclonebench_v2", "code_clone", "clone_discovery", languages=("java",),
     license="CC BY-NC 4.0 and upstream IJaDataset source terms",
     source_url="https://github.com/clonebench/BigCloneBench", access="manual",
-    notes="Prepare local source-span reference records and use matheel evaluate-clones.", overwrite=True,
+    notes="Prepare local source-span reference records and use matheel evaluate-clones.", overwrite=True, pilot=True,
 )
 register_dataset_entry(
     "aigcodeset", "ai_authorship", "single_snippet_classification", languages=("python",),
