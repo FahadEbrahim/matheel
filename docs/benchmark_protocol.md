@@ -123,15 +123,17 @@ algorithm interface as custom leaderboards:
 Every result records the full effective configuration and a SHA-256 method ID,
 including scorer defaults, feature weights, preprocessing, tokenizer, chunking,
 model/backend settings, package version, and the custom module's content hash.
-Display names are not identities. A real embedding method requires an immutable
-Hub model revision; the runner resolves that snapshot for execution and preserves
-the canonical model name/revision in shared results. A `static_hash` result is a
-hashing baseline, not a trained embedding model.
+Frozen embedding runs require an explicit backend and immutable Hub commit.
+Omitted and empty weights both select the default semantic blend. Ordinary
+leaderboards also load the specified snapshot whenever a revision is declared.
+Both paths preserve the canonical model name and revision in shared results.
+Leave the revision unset for custom, purely lexical and `static_hash` methods.
 
 ```bash
 matheel benchmark evaluate protocol.local.json methods.json \
-  --output-dir benchmark_artifacts --basename plagiarism_v1
-matheel benchmark validate benchmark_artifacts/plagiarism_v1.json
+  --output-dir benchmark_artifacts --basename plagiarism_v1 --score-artifact-dir scores
+matheel benchmark validate benchmark_artifacts/plagiarism_v1.json \
+  --protocol protocol.local.json --score-artifact-dir scores
 ```
 
 Evaluation exports the usual leaderboard CSV, JSON, HTML, detail report, and
@@ -152,11 +154,17 @@ missing or nonfinite metrics make the affected aggregate unranked. The exported
 `eligible` fields make the gate visible. Partial results are not silently averaged
 into official rankings.
 
-The result importer verifies protocol and dataset fingerprints, method
-configuration hashes, required metric rows, runtime fields, aggregate values,
-coverage eligibility, and ranks. It recomputes the aggregate from per-dataset
-scores. Validation checks artifact consistency; it cannot prove that an external
-submitter executed the claimed model or followed the stated experiment.
+The CLI returns a `validation_level` describing the evidence it checked.
+
+| Level | Inputs and checks |
+| --- | --- |
+| `structural` | The report alone supports checks of protocol and method identities, declared dataset fingerprints, coverage, aggregates and ranks. This mode supports historical reports. |
+| `score_replay` | Add `--score-artifact-dir` to require a complete set of indexed predictions, check file hashes and recompute every metric and ranking using the supplied judgments. A portable protocol also pins the evaluation settings. |
+| `trusted_dataset_replay` | Also pass a trusted `--protocol` with local dataset paths. Matheel rechecks source fingerprints, pair multiplicities, query and document IDs, self-exclusion, labels and graded relevance. |
+
+Use your own local protocol for public review. Dataset paths embedded in a result
+are ignored. Replay checks the recorded predictions without executing the method.
+An independent run is still necessary to establish which model produced them.
 
 ## Review and compare results
 
@@ -225,6 +233,6 @@ metadata, and scores, without source-code text or absolute paths. The result's
 `metadata.score_artifacts` index records filenames, SHA-256 fingerprints, row
 counts, columns, datasets, and complete method IDs. Keep licensed source data
 separate from these result files. Validate a received score bundle with
-`validate_benchmark_result(payload, score_artifact_dir="score_artifacts")`.
+`validate_benchmark_result(payload, protocol=local_protocol, score_artifact_dir="score_artifacts")`.
 Score files are optional for local experiments; reviewed public results should
 include them or explain any distribution restriction.

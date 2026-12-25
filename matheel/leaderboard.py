@@ -13,6 +13,7 @@ from .calibration import calibration_report
 from .datasets import dataset_task_type, load_pair_datasets, load_retrieval_datasets, normalize_dataset_task_type
 from .evaluation import evaluate_pair_dataset, evaluate_retrieval_dataset
 from .leaderboard_presets import get_leaderboard_algorithm_preset
+from .model_routing import resolve_model_snapshot
 from ._path_utils import path_name
 from .reproducibility import collect_reproducibility_snapshot, write_reproducibility_snapshot
 from .task_eligibility import (
@@ -281,6 +282,16 @@ def _evaluate_leaderboard_run(manifest, dataset_config, algorithm_config, *, sco
     return _evaluate_retrieval_leaderboard_run(manifest, dataset_config, algorithm_config, score_artifact_dir=score_artifact_dir)
 
 
+def _pair_leaderboard_metrics(scored, metrics):
+    """Compute the same optional curve metrics for live and replayed scores."""
+    metrics = dict(metrics)
+    try:
+        summary = calibration_report(scored, score_key="similarity_score", label_key="label")["summary"]
+    except ValueError:
+        return metrics
+    return {**metrics, "auroc": summary["auroc"], "average_precision": summary["average_precision"]}
+
+
 def _evaluate_pair_leaderboard_run(manifest, dataset_config, algorithm_config, *, score_artifact_dir=None):
     dataset = load_pair_datasets(dataset_config["spec"])
     dataset_config["domain"] = dataset_task_type(dataset)
@@ -290,15 +301,9 @@ def _evaluate_pair_leaderboard_run(manifest, dataset_config, algorithm_config, *
         similarity_options=_leaderboard_similarity_options(dataset_config, algorithm_config),
         algorithm=algorithm_config.get("algorithm_path"),
         algorithm_options=algorithm_config.get("algorithm_options"),
+        opaque_ids=True,
     )
-    metrics = dict(metrics)
-    try:
-        calibration = calibration_report(scored, score_key="similarity_score", label_key="label")
-    except ValueError:
-        calibration = None
-    if calibration is not None:
-        metrics["auroc"] = calibration["summary"]["auroc"]
-        metrics["average_precision"] = calibration["summary"]["average_precision"]
+    metrics = _pair_leaderboard_metrics(scored, metrics)
     artifact = _write_score_artifact(scored, dataset_config, algorithm_config, score_artifact_dir)
     return [
         {**_leaderboard_row(
@@ -330,6 +335,7 @@ def _evaluate_retrieval_leaderboard_run(manifest, dataset_config, algorithm_conf
         similarity_options=_leaderboard_similarity_options(dataset_config, algorithm_config),
         algorithm=algorithm_config.get("algorithm_path"),
         algorithm_options=algorithm_config.get("algorithm_options"),
+        opaque_ids=True,
         **metric_options,
         **(retrieval_options or {}),
     )
@@ -376,10 +382,13 @@ def _write_score_artifact(scored, dataset_config, algorithm_config, output_dir):
             "rows": len(frame), "columns": list(frame.columns)}
 
 def _leaderboard_similarity_options(dataset_config, algorithm_config):
-    return {
+    options = {
         **algorithm_config["similarity_options"],
         **dataset_config.get("similarity_options", {}),
     }
+    return resolve_model_snapshot(
+        options, algorithm_config.get("model_revision"), custom=bool(algorithm_config.get("algorithm_path"))
+    )
 
 
 def _leaderboard_row(task_family, dataset_config, algorithm_config, metric, value, sample_count):
@@ -523,7 +532,7 @@ def _normalize_leaderboard_algorithm(item, index=1, base_dir=None):
         "similarity_options": options,
         "threshold": payload.get("threshold"),
         "k": payload.get("k"),
-        **({"model_revision": payload["model_revision"]} if payload.get("model_revision") else {}),
+        **({"model_revision": payload["model_revision"]} if payload.get("model_revision") is not None else {}),
         **({"task_eligibility": normalize_task_eligibility(payload["task_eligibility"])} if "task_eligibility" in payload else {}),
         **({"dataset_exclusions": normalize_dataset_exclusions(payload["dataset_exclusions"])} if "dataset_exclusions" in payload else {}),
         **({"retrieval_options": normalize_retrieval_options(payload["retrieval_options"])} if "retrieval_options" in payload else {}),

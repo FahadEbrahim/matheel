@@ -285,10 +285,12 @@ def test_leaderboard_artifacts_publish_hashes_without_runtime_paths(tmp_path, mo
                   {'left_id': 'A', 'right_id': 'C', 'label': 0}]).to_csv(root / 'pairs.csv', index=False)
     (root / 'metadata.json').write_text(json.dumps({'dataset_kind': 'pair_classification', 'task_type': 'plagiarism'}))
     calls = []
-    def prepare(dataset, **kwargs):
+    def prepare(dataset, prepared_texts, **kwargs):
         calls.append(True)
+        assert set(prepared_texts) == set(dataset.files["file_id"])
+        assert set(prepared_texts).isdisjoint("ABC")
         return complete_context([('a', 'b', 1, 1), ('a', 'c', 0, 0), ('b', 'c', .2, .2)],
-                                {'a': 'A', 'b': 'B', 'c': 'C'}, {})
+                                dict(zip("abc", prepared_texts, strict=True)), {})
     monkeypatch.setattr(jplag, 'prepare_dataset', prepare)
     report, artifacts = run_leaderboard({'datasets': [{'name': 'tiny', 'task': 'pair', 'path': str(root)}],
         'algorithms': [{'name': 'JPlag', 'algorithm_path': 'matheel.external_detectors.jplag', 'algorithm_options': options}]},

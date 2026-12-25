@@ -1,12 +1,13 @@
 import math
+from contextlib import contextmanager
 from inspect import signature
 
 import pandas as pd
 
 from . import similarity as _similarity
+from ._scoring_inputs import ScoringInputs
 from .algorithms import (
     attach_algorithm_metadata,
-    prepare_algorithm_dataset,
     resolve_pair_algorithm,
     score_pair_with_algorithm,
 )
@@ -19,6 +20,69 @@ from .resampling import DataSplit, summarize_metric_samples
 from .similarity import calculate_similarity
 
 
+@contextmanager
+def _dataset_scorer(
+    dataset, texts, options, *, document_file_ids, query_file_ids=None,
+    scorer=None, algorithm=None, algorithm_options=None, opaque_ids=False,
+    precompute_multivector=True,
+):
+    """Prepare one scorer and keep callback inputs separate from evaluation rows."""
+    if scorer is not None and algorithm is not None:
+        raise ValueError("Use either scorer or algorithm, not both.")
+    retrieval = isinstance(dataset, RetrievalDataset)
+    left, right = ("query_file_id", "document_file_id") if retrieval else ("left_id", "right_id")
+    if scorer is None and algorithm is None:
+        documents = set(document_file_ids)
+        queries = set(query_file_ids) if retrieval else None
+        context = None
+        if documents and (not retrieval or queries):
+            context = _prepare_builtin_scoring_context(
+                texts, options, query_file_ids=queries, document_file_ids=documents,
+                precompute_multivector=precompute_multivector,
+            )
+
+        def score(row):
+            return _score_builtin_pair(context, str(row[left]), str(row[right]), left_is_query=retrieval)
+
+        yield score, None
+        return
+
+    if algorithm is not None:
+        algorithm = resolve_pair_algorithm(algorithm)
+        texts = _preprocess_algorithm_texts(texts, options)
+    inputs = ScoringInputs(dataset, texts, opaque_ids)
+    with inputs.prepare(algorithm, dataset, texts, algorithm_options) as context:
+        def score(row):
+            a, b = texts[str(row[left])], texts[str(row[right])]
+            safe_row = inputs.row(row)
+            if scorer is not None:
+                return scorer(a, b, safe_row)
+            return score_pair_with_algorithm(
+                a, b, algorithm, algorithm_options=algorithm_options,
+                dataset_context=context, row=safe_row,
+            )
+
+        yield score, algorithm
+
+
+def _finite_score(value):
+    score = float(value)
+    if not math.isfinite(score):
+        raise ValueError(f"Scorers must return finite scores. Got: {value}")
+    return score
+
+
+def _check_score_column(score_column, dataset, *, two_stage=False):
+    if isinstance(dataset, PairDataset):
+        reserved = {"left_id", "right_id", "label"}
+    else:
+        reserved = {"query_id", "document_id", "query_file_id", "document_file_id", "relevance"}
+        if two_stage:
+            reserved.update({"candidate_rank", "candidate_score"})
+    if score_column in reserved:
+        raise ValueError(f"score_column cannot overwrite the evaluation field {score_column!r}.")
+
+
 def score_pair_dataset(
     dataset,
     scorer=None,
@@ -27,69 +91,19 @@ def score_pair_dataset(
     *,
     algorithm=None,
     algorithm_options=None,
+    opaque_ids=False,
 ):
     if not isinstance(dataset, PairDataset):
         dataset = load_pair_dataset(dataset)
-    if scorer is not None and algorithm is not None:
-        raise ValueError("Use either scorer or algorithm, not both.")
+    _check_score_column(score_column, dataset)
     texts = load_code_texts(dataset)
-    options = dict(similarity_options or {})
-    resolved_algorithm = resolve_pair_algorithm(algorithm) if algorithm is not None else None
-    if resolved_algorithm is not None:
-        texts = _preprocess_algorithm_texts(texts, options)
-    pair_rows = dataset.pairs.to_dict(orient="records")
-    builtin_context = None
-    if scorer is None and resolved_algorithm is None and pair_rows:
-        used_file_ids = {
-            str(row[key])
-            for row in pair_rows
-            for key in ("left_id", "right_id")
-        }
-        builtin_context = _prepare_builtin_scoring_context(
-            texts,
-            options,
-            document_file_ids=used_file_ids,
-        )
-    dataset_context = (
-        prepare_algorithm_dataset(
-            resolved_algorithm,
-            dataset,
-            algorithm_options=algorithm_options,
-            prepared_texts=texts,
-        )
-        if resolved_algorithm is not None
-        else None
-    )
-    rows = []
-    for pair in pair_rows:
-        left_id = str(pair["left_id"])
-        right_id = str(pair["right_id"])
-        left_text = texts[left_id]
-        right_text = texts[right_id]
-        if resolved_algorithm is not None:
-            score = score_pair_with_algorithm(
-                left_text,
-                right_text,
-                resolved_algorithm,
-                algorithm_options=algorithm_options,
-                dataset_context=dataset_context,
-                row=pair,
-            )
-        elif scorer is None:
-            score = _score_builtin_pair(
-                builtin_context,
-                left_id,
-                right_id,
-                left_is_query=False,
-            )
-        else:
-            score = scorer(left_text, right_text, pair)
-        numeric_score = float(score)
-        if not math.isfinite(numeric_score):
-            raise ValueError(f"Pair score must be finite. Got: {score}")
-        row = dict(pair)
-        row[score_column] = numeric_score
-        rows.append(row)
+    pairs = dataset.pairs.to_dict(orient="records")
+    used_ids = (str(pair[key]) for pair in pairs for key in ("left_id", "right_id"))
+    with _dataset_scorer(
+        dataset, texts, dict(similarity_options or {}), document_file_ids=used_ids,
+        scorer=scorer, algorithm=algorithm, algorithm_options=algorithm_options, opaque_ids=opaque_ids,
+    ) as (score, resolved_algorithm):
+        rows = [{**pair, score_column: _finite_score(score(pair))} for pair in pairs]
     scored = pd.DataFrame(rows)
     if resolved_algorithm is not None:
         attach_algorithm_metadata(scored, resolved_algorithm, algorithm_options=algorithm_options)
@@ -125,6 +139,7 @@ def evaluate_pair_dataset(
     *,
     algorithm=None,
     algorithm_options=None,
+    opaque_ids=False,
 ):
     scored_pairs = score_pair_dataset(
         dataset,
@@ -133,6 +148,7 @@ def evaluate_pair_dataset(
         score_column=score_column,
         algorithm=algorithm,
         algorithm_options=algorithm_options,
+        opaque_ids=opaque_ids,
     )
     metrics = pair_classification_metrics(
         scored_pairs,
@@ -151,29 +167,13 @@ def score_retrieval_dataset(
     algorithm=None,
     algorithm_options=None,
     exclude_self_matches=False,
+    opaque_ids=False,
 ):
     if not isinstance(dataset, RetrievalDataset):
         dataset = load_retrieval_dataset(dataset)
-    if scorer is not None and algorithm is not None:
-        raise ValueError("Use either scorer or algorithm, not both.")
+    _check_score_column(score_column, dataset)
     texts = load_code_texts(dataset)
-    options = dict(similarity_options or {})
     qrels_lookup = _qrels_lookup(dataset.qrels)
-    resolved_algorithm = resolve_pair_algorithm(algorithm) if algorithm is not None else None
-    if resolved_algorithm is not None:
-        texts = _preprocess_algorithm_texts(texts, options)
-    dataset_context = (
-        prepare_algorithm_dataset(
-            resolved_algorithm,
-            dataset,
-            algorithm_options=algorithm_options,
-            prepared_texts=texts,
-        )
-        if resolved_algorithm is not None
-        else None
-    )
-    rows = []
-
     query_rows = dataset.queries.to_dict(orient="records")
     corpus_rows = dataset.corpus.to_dict(orient="records")
     if exclude_self_matches:
@@ -184,54 +184,31 @@ def score_retrieval_dataset(
             for (query_id, document_id), relevance in qrels_lookup.items()
         ):
             raise ValueError("Self-excluded retrieval cannot contain a relevant query/document with the same file_id.")
-    builtin_context = None
-    if scorer is None and resolved_algorithm is None and query_rows and corpus_rows:
-        builtin_context = _prepare_builtin_scoring_context(
-            texts,
-            options,
-            query_file_ids={str(row["file_id"]) for row in query_rows},
-            document_file_ids={str(row["file_id"]) for row in corpus_rows},
-        )
-    for query in query_rows:
-        query_id = str(query["query_id"])
-        query_file_id = str(query["file_id"])
-        query_text = texts[query_file_id]
-        for document in corpus_rows:
-            document_id = str(document["document_id"])
-            document_file_id = str(document["file_id"])
-            if exclude_self_matches and query_file_id == document_file_id:
-                continue
-            document_text = texts[document_file_id]
-            row = {
-                "query_id": query_id,
-                "document_id": document_id,
-                "query_file_id": query_file_id,
-                "document_file_id": document_file_id,
-                "relevance": float(qrels_lookup.get((query_id, document_id), 0.0)),
-            }
-            if resolved_algorithm is not None:
-                score = score_pair_with_algorithm(
-                    query_text,
-                    document_text,
-                    resolved_algorithm,
-                    algorithm_options=algorithm_options,
-                    dataset_context=dataset_context,
-                    row=row,
-                )
-            elif scorer is None:
-                score = _score_builtin_pair(
-                    builtin_context,
-                    query_file_id,
-                    document_file_id,
-                    left_is_query=True,
-                )
-            else:
-                score = scorer(query_text, document_text, row)
-            numeric_score = float(score)
-            if not math.isfinite(numeric_score):
-                raise ValueError(f"Retrieval score must be finite. Got: {score}")
-            row[score_column] = numeric_score
-            rows.append(row)
+    rows = []
+    with _dataset_scorer(
+        dataset, texts, dict(similarity_options or {}),
+        query_file_ids=(str(row["file_id"]) for row in query_rows),
+        document_file_ids=(str(row["file_id"]) for row in corpus_rows),
+        scorer=scorer, algorithm=algorithm, algorithm_options=algorithm_options, opaque_ids=opaque_ids,
+    ) as (score, resolved_algorithm):
+        for query in query_rows:
+            query_id = str(query["query_id"])
+            query_file_id = str(query["file_id"])
+            for document in corpus_rows:
+                document_id = str(document["document_id"])
+                document_file_id = str(document["file_id"])
+                if exclude_self_matches and query_file_id == document_file_id:
+                    continue
+                row = {
+                    "query_id": query_id,
+                    "document_id": document_id,
+                    "query_file_id": query_file_id,
+                    "document_file_id": document_file_id,
+                }
+                value = _finite_score(score(row))
+                row["relevance"] = float(qrels_lookup.get((query_id, document_id), 0.0))
+                row[score_column] = value
+                rows.append(row)
 
     scored = pd.DataFrame(rows) if rows else pd.DataFrame(columns=[
         "query_id", "document_id", "query_file_id", "document_file_id", "relevance", score_column,
@@ -655,6 +632,7 @@ def evaluate_retrieval_dataset(
     algorithm_options=None,
     exclude_self_matches=False,
     include_map_at_r=False,
+    opaque_ids=False,
 ):
     if not isinstance(dataset, RetrievalDataset):
         dataset = load_retrieval_dataset(dataset)
@@ -665,6 +643,7 @@ def evaluate_retrieval_dataset(
         score_column=score_column,
         algorithm=algorithm,
         algorithm_options=algorithm_options,
+        opaque_ids=opaque_ids,
         exclude_self_matches=exclude_self_matches,
     )
     metrics = retrieval_ranking_metrics(

@@ -1,4 +1,8 @@
+import re
+from pathlib import Path
 from threading import RLock
+
+from .feature_weights import resolve_feature_weights
 
 
 _BACKEND_ALIASES = {
@@ -39,6 +43,38 @@ def normalize_vector_backend_name(name):
         supported = ", ".join(available_vector_backends())
         raise ValueError(f"Unsupported vector backend: {name}. Supported backends: {supported}")
     return normalized
+
+
+def resolve_model_snapshot(options, revision, *, required=False, custom=False):
+    """Bind a method's encoder to an immutable Hub snapshot for execution only."""
+    if "model_revision" in options:
+        raise ValueError("Specify model_revision at the algorithm level, outside similarity_options.")
+    if revision is None and not required:
+        return options
+    weights = {} if custom else resolve_feature_weights(
+        options.get("feature_weights"), options.get("code_metric_weight", 0.0)
+    )
+    backend = normalize_vector_backend_name(options.get("vector_backend")) if weights.get("semantic") else None
+    if backend in (None, "static_hash"):
+        if revision is not None:
+            raise ValueError("model_revision requires a built-in semantic method with a Hub model.")
+        return options
+    if backend == "auto":
+        raise ValueError("Pinned semantic methods require an explicit vector_backend so snapshot paths cannot change model routing.")
+    model = options.get("model_name")
+    if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", revision) or not model or Path(str(model)).exists():
+        raise ValueError("Embedding methods require a canonical model_name and immutable 40-character model_revision.")
+
+    from huggingface_hub import snapshot_download
+
+    try:
+        snapshot = snapshot_download(repo_id=model, revision=revision, local_files_only=True)
+    except OSError:
+        snapshot = snapshot_download(
+            repo_id=model, revision=revision,
+            ignore_patterns=["onnx/*", "openvino/*", "*.onnx", "*.h5", "*.msgpack", "*.tflite"],
+        )
+    return {**options, "model_name": snapshot}
 
 
 def load_hf_model_info(model_name):

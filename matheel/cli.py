@@ -1070,8 +1070,9 @@ def benchmark_freeze_command(manifest_file, output_path, benchmark_id):
 @click.argument("methods_file", type=click.Path(exists=True, dir_okay=False))
 @click.option("--output-dir", required=True, type=click.Path(file_okay=False))
 @click.option("--basename", default="benchmark", show_default=True)
+@click.option("--score-artifact-dir", type=click.Path(file_okay=False), help="Write per-example predictions for replay.")
 @click.option("--format", "output_format", type=click.Choice(("text", "json")), default="text")
-def benchmark_evaluate_command(protocol_file, methods_file, output_dir, basename, output_format):
+def benchmark_evaluate_command(protocol_file, methods_file, output_dir, basename, output_format, score_artifact_dir):
     """Evaluate an algorithms JSON list/object against a frozen protocol."""
     from .benchmark_protocol import load_benchmark_protocol, run_benchmark_protocol
     from .leaderboard import _resolve_relative_paths
@@ -1083,7 +1084,10 @@ def benchmark_evaluate_command(protocol_file, methods_file, output_dir, basename
         if not isinstance(methods, list) or not methods:
             raise ValueError("Methods file must contain a nonempty algorithms list.")
         methods = [_resolve_relative_paths(item, base_dir=methods_path.parent) if isinstance(item, dict) else item for item in methods]
-        report, artifacts = run_benchmark_protocol(load_benchmark_protocol(protocol_file), methods, output_dir=output_dir, basename=basename)
+        report, artifacts = run_benchmark_protocol(
+            load_benchmark_protocol(protocol_file), methods, output_dir=output_dir,
+            basename=basename, score_artifact_dir=score_artifact_dir,
+        )
     except (ValueError, KeyError, OSError) as exc:
         raise click.ClickException(str(exc)) from exc
     _echo_leaderboard_summary(report, artifacts, output_format)
@@ -1092,14 +1096,17 @@ def benchmark_evaluate_command(protocol_file, methods_file, output_dir, basename
 @benchmark_group.command(name="validate")
 @click.argument("result_file", type=click.Path(exists=True, dir_okay=False))
 @click.option("--protocol", "protocol_file", type=click.Path(exists=True, dir_okay=False))
-def benchmark_validate_command(result_file, protocol_file):
-    """Check imported results against their frozen protocol and recomputed ranks."""
+@click.option("--score-artifact-dir", type=click.Path(exists=True, file_okay=False),
+              help="Replay predictions. Add a trusted local --protocol to verify IDs and judgments.")
+def benchmark_validate_command(result_file, protocol_file, score_artifact_dir):
+    """Check imported results, optionally recomputing metrics from score CSVs."""
     from .benchmark_protocol import load_benchmark_protocol, validate_benchmark_result
 
     try:
         payload = json.loads(Path(result_file).read_text(encoding="utf-8"))
         protocol = load_benchmark_protocol(protocol_file) if protocol_file else None
-        result = validate_benchmark_result(payload, protocol=protocol)
+        result = validate_benchmark_result(payload, protocol=protocol, score_artifact_dir=score_artifact_dir)
+        result.setdefault("validation_level", "structural")
     except (ValueError, KeyError, OSError) as exc:
         raise click.ClickException(str(exc)) from exc
     _echo_json(result)
