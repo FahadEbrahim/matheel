@@ -1,7 +1,7 @@
 # Matheel
 
 [![Tests](https://github.com/FahadEbrahim/matheel/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/FahadEbrahim/matheel/actions/workflows/tests.yml)
-[![PyPI](https://img.shields.io/pypi/v/matheel.svg?cacheSeconds=3600&release=v0.8.0)](https://pypi.org/project/matheel/)
+[![PyPI](https://img.shields.io/pypi/v/matheel.svg?cacheSeconds=3600&release=v0.8.1)](https://pypi.org/project/matheel/)
 [![Python versions](https://img.shields.io/pypi/pyversions/matheel.svg?cacheSeconds=3600)](https://pypi.org/project/matheel/)
 [![Docs](https://img.shields.io/badge/docs-GitHub%20Pages-blue.svg)](https://fahadebrahim.github.io/matheel/)
 [![Latest release](https://img.shields.io/github/v/release/FahadEbrahim/matheel.svg)](https://github.com/FahadEbrahim/matheel/releases)
@@ -9,7 +9,7 @@
 
 Matheel is a Python package and CLI for source-code similarity. It combines semantic embeddings, lexical similarity, chunking, preprocessing, and code evaluation metrics in one workflow.
 
-Matheel 0.8.0 also benchmarks functional retrieval, directional cross-language retrieval, typed clone discovery, and single-snippet AI authorship. Codex is credited as author in the 0.8.0 package metadata.
+Matheel also benchmarks functional retrieval, directional cross-language retrieval, typed clone discovery, and single-snippet AI authorship. Codex is credited as author in the package metadata.
 
 ## Installation
 
