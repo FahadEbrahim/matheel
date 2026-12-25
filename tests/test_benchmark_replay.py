@@ -156,3 +156,88 @@ def test_replay_does_not_require_artifacts_for_failed_or_excluded_tasks(tmp_path
     failed, _ = failed_benchmark_result(protocol, [method], elapsed_seconds=1800)
     merged, _ = merge_benchmark_results(protocol, [payload, failed])
     assert validate_benchmark_result(merged, protocol=protocol, score_artifact_dir=scores)["valid"]
+
+
+def test_threshold_is_refitted_from_held_out_predictions_even_if_test_scores_still_match(tmp_path):
+    payload, scores, protocol = _run(tmp_path, calibrate=True)
+    assert len(payload["metadata"]["validation_artifacts"]) == 1
+    assert validate_benchmark_result(payload, protocol=protocol, score_artifact_dir=scores)["valid"]
+    # This threshold leaves every test prediction negative, just like the original.
+    payload["metadata"]["thresholds"][0]["threshold"] = 1.0
+    for row in payload["per_dataset"]:
+        if row["task_family"] == "pair":
+            row["selected_threshold"] = 1.0
+    with pytest.raises(ValueError, match="held-out"):
+        validate_benchmark_result(payload, score_artifact_dir=scores)
+
+
+def test_calibration_failure_is_local_and_never_falls_back_to_test_scoring(tmp_path):
+    _, _, protocol = _run(tmp_path, calibrate=True)
+    method = tmp_path / "broken.py"
+    method.write_text(
+        'def score_pair(code_a, code_b):\n'
+        '    if code_a.startswith("# validation"):\n'
+        '        raise RuntimeError("private details")\n'
+        '    return 0.5\n'
+    )
+    methods = [
+        {"name": "broken", "algorithm_path": str(method)},
+        {"name": "excluded", "algorithm_path": str(method), "dataset_exclusions": {"pairs": "Search only"}},
+        {"name": "working", "feature_weights": {"levenshtein": 1.0}},
+    ]
+    scores = tmp_path / "mixed"
+    report, _ = run_benchmark_protocol(protocol, methods, score_artifact_dir=scores)
+    rows = report["per_dataset"]
+    pairs = rows[rows.dataset_name.eq("pairs")]
+    failed = pairs[pairs.algorithm_name.eq("broken")]
+    assert len(failed) == len(protocol["pair_metrics"])
+    assert failed.status.eq("failed").all() and not failed.eligible.any()
+    assert failed.score.isna().all() and failed["rank"].isna().all()
+    assert failed.sample_count.eq(0).all() and failed.selected_threshold.isna().all()
+    assert failed.error.eq("Validation calibration failed (RuntimeError).").all()
+    assert pairs[pairs.algorithm_name.eq("excluded")].status.eq("not_applicable").all()
+    assert pairs[pairs.algorithm_name.eq("working")].eligible.all()
+    assert rows[rows.dataset_name.eq("search")].eligible.all()
+    assert [item["algorithm_name"] for item in report["metadata"]["thresholds"]] == ["working"]
+    assert len(report["metadata"]["score_artifacts"]) == 4
+    assert validate_benchmark_result(report, protocol=protocol, score_artifact_dir=scores)["valid"]
+
+
+@pytest.mark.parametrize("section", ["aggregate", "per_dataset", "score_artifacts"])
+def test_method_names_agree_across_result_and_predictions(tmp_path, section):
+    payload, scores, _ = _run(tmp_path)
+    records = payload["metadata"] if section == "score_artifacts" else payload
+    records[section][0]["algorithm_name"] = "substitute"
+    with pytest.raises(ValueError):
+        validate_benchmark_result(payload, score_artifact_dir=scores)
+
+
+def test_replay_ignores_local_paths_in_imported_reports(tmp_path):
+    payload, scores, _ = _run(tmp_path)
+    for entry in payload["metadata"]["benchmark_protocol"]["datasets"]:
+        entry["path"] = str(tmp_path / "missing")
+    result = validate_benchmark_result(payload, score_artifact_dir=scores)
+    assert result["validation_level"] == "score_replay"
+
+
+def test_query_with_no_eligible_candidates_is_included_in_replay(tmp_path):
+    root = tmp_path / "search"
+    write_retrieval_dataset(
+        root,
+        files=[{"file_id": "a", "text": "A"}, {"file_id": "b", "text": "B"}],
+        queries=[{"query_id": "q1", "file_id": "a"}, {"query_id": "q2", "file_id": "b"}],
+        corpus=[{"document_id": "d", "file_id": "a"}],
+        qrels=[{"query_id": "q2", "document_id": "d", "relevance": 2}],
+    )
+    protocol = freeze_benchmark_protocol({"datasets": [{
+        "name": "search", "task": "retrieval", "path": str(root), "k": 1, "split": "test",
+        "source_url": "https://example.org/data", "source_revision": "a" * 40,
+        "selection": {"candidate_policy": "exclude_same_file"},
+    }]})
+    scores = tmp_path / "scores"
+    report, _ = run_benchmark_protocol(
+        protocol, [{"name": "LCS", "feature_weights": {"lcs": 1}}], score_artifact_dir=scores,
+    )
+    assert report["per_dataset"].score.eq(0.5).all()
+    for supplied in (None, protocol):
+        assert validate_benchmark_result(report, protocol=supplied, score_artifact_dir=scores)["valid"]

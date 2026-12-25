@@ -99,7 +99,8 @@ def publish_benchmark_results(results_dir, *, score_zip, destination=DEFAULT_DES
     completed = {(row["algorithm_id"], row["dataset_name"]) for row in payload["per_dataset"] if row["score"] is not None}
     if not completed.issubset(indexed):
         raise ValueError("Every completed method/dataset score requires an audited score CSV.")
-    for entry in index:
+    calibration = payload["metadata"].get("validation_artifacts", [])
+    for entry in [*index, *calibration]:
         frame = pd.read_csv(score_dir / entry["filename"], dtype=str, keep_default_na=False)
         if not set(frame.columns).issubset(_SCORE_COLUMNS):
             raise ValueError("Score CSVs may contain identifiers, labels/groups, and scores only.")
@@ -139,16 +140,18 @@ def publish_benchmark_results(results_dir, *, score_zip, destination=DEFAULT_DES
             shutil.copyfile(path, staged / path.name)
         (staged / "protocol.json").write_text(json.dumps(protocol, indent=2, sort_keys=True), encoding="utf-8")
         score_index = {"protocol_id": protocol["protocol_id"], "benchmark_id": protocol["benchmark_id"], "score_artifacts": index}
+        if calibration:
+            score_index["validation_artifacts"] = calibration
         (staged / "score_index.json").write_text(json.dumps(score_index, indent=2, sort_keys=True), encoding="utf-8")
         staged_zip = zip_path.with_suffix(zip_path.suffix + ".tmp")
         try:
             with zipfile.ZipFile(staged_zip, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
                 bundle.writestr("score_index.json", json.dumps(score_index, indent=2, sort_keys=True))
                 bundle.writestr("protocol.json", json.dumps(protocol, indent=2, sort_keys=True))
-                for entry in sorted(index, key=lambda item: item["filename"]):
+                for entry in sorted([*index, *calibration], key=lambda item: item["filename"]):
                     bundle.write(score_dir / entry["filename"], arcname=f"scores/{entry['filename']}")
             summary = {
-                **validated, "declared_methods": len(expected), "score_files": len(index),
+                **validated, "declared_methods": len(expected), "score_files": len(index) + len(calibration),
                 "score_zip": {"filename": zip_path.name, "sha256": hashlib.sha256(staged_zip.read_bytes()).hexdigest()},
                 "artifacts": {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in sorted(staged.iterdir())},
             }

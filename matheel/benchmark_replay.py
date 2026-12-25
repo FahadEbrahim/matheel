@@ -7,6 +7,7 @@ from io import BytesIO
 
 import pandas as pd
 
+from .calibration import calibrate_threshold
 from .datasets import load_pair_dataset, load_retrieval_dataset
 from .evaluation import _qrels_lookup, pair_classification_metrics, retrieval_ranking_metrics
 from .leaderboard import _pair_leaderboard_metrics
@@ -40,16 +41,20 @@ def _read_scores(directory, item, entry):
     return frame
 
 
-def _pair_metrics(frame, entry, threshold, trusted):
+def _check_pairs(frame, path):
     if not frame["label"].isin([0, 1]).all():
         raise ValueError("Score artifact labels must be binary.")
     frame["label"] = frame["label"].astype(int)
-    if trusted:
+    if path:
         def ledger(pairs):
             return Counter(pairs[["left_id", "right_id", "label"]].itertuples(index=False, name=None))
 
-        if ledger(frame) != ledger(load_pair_dataset(entry["path"]).pairs):
+        if ledger(frame) != ledger(load_pair_dataset(path).pairs):
             raise ValueError("Pair IDs or labels differ from the frozen dataset.")
+
+
+def _pair_metrics(frame, entry, threshold, trusted):
+    _check_pairs(frame, entry["path"] if trusted else None)
     return _pair_leaderboard_metrics(frame, pair_classification_metrics(frame, threshold=threshold))
 
 
@@ -102,7 +107,7 @@ def _threshold(group, policy, thresholds):
     else:
         if key not in thresholds or "selected_threshold" not in group:
             raise ValueError("Missing validation threshold for pair score replay.")
-        value = thresholds[key]
+        value = thresholds.pop(key)
     if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value):
         raise ValueError("Invalid pair threshold.")
     if "selected_threshold" in group and not group["selected_threshold"].eq(value).all():
@@ -110,17 +115,56 @@ def _threshold(group, policy, thresholds):
     return value
 
 
+def _artifact_index(items, filenames):
+    index = {}
+    for item in items:
+        key = (item["algorithm_id"], item["dataset_name"])
+        if key in index or item["filename"] in filenames:
+            raise ValueError("Duplicate score artifact.")
+        index[key] = item
+        filenames.add(item["filename"])
+    return index
+
+
+def _verify_calibration(directory, artifact, entry, threshold, trusted):
+    if not artifact:
+        raise ValueError("Missing held-out predictions for validation threshold replay.")
+    validation = {"task_family": "pair", "expected_result_count": entry["validation_content"]["counts"]["pairs"]}
+    frame = _read_scores(directory, artifact, validation)
+    _check_pairs(frame, entry["validation_path"] if trusted else None)
+    if calibrate_threshold(frame, score_key="similarity_score")["threshold"] != threshold:
+        raise ValueError("Selected threshold does not match the held-out validation predictions.")
+
+
+def _requires_predictions(group, entry):
+    unscored = group["status"].isin(["failed", "not_applicable"]) if "status" in group else None
+    if group["sample_count"].eq(0).all():
+        if unscored is None or not unscored.all():
+            raise ValueError("Only failed or excluded tasks may omit predictions.")
+        return False
+    if unscored is not None and unscored.any():
+        raise ValueError("Failed or excluded tasks cannot claim predictions.")
+    if not group["sample_count"].eq(entry["expected_result_count"]).all():
+        raise ValueError("Incomplete result coverage.")
+    return True
+
+
+def _verify_metrics(rows, group, entry, values):
+    for index, metric, score in group[["metric", "score"]].itertuples():
+        value = values.get(metric)
+        if pd.isna(value) and pd.isna(score):
+            continue
+        if pd.isna(value) or pd.isna(score) or not math.isclose(value, score, rel_tol=1e-10, abs_tol=1e-12):
+            raise ValueError(f"Score replay disagrees with {metric} for {entry['name']}.")
+        rows.at[index, "score"] = value
+
+
 def replay_scores(rows, metadata, protocol, directory, *, trusted):
     """Verify each completed run and use replayed values for downstream ranking."""
     entries = {entry["name"]: entry for entry in protocol["datasets"]}
-    artifacts = {}
     filenames = set()
-    for item in metadata.get("score_artifacts", []):
-        key = (item["algorithm_id"], item["dataset_name"])
-        if key in artifacts or item["filename"] in filenames:
-            raise ValueError("Duplicate score artifact.")
-        artifacts[key] = item
-        filenames.add(item["filename"])
+    artifacts = _artifact_index(metadata.get("score_artifacts", []), filenames)
+    validation = _artifact_index(metadata.get("validation_artifacts", []), filenames)
     thresholds = {}
     for item in metadata.get("thresholds", []):
         key = (item["dataset_name"], item["algorithm_name"])
@@ -130,24 +174,18 @@ def replay_scores(rows, metadata, protocol, directory, *, trusted):
 
     for key, group in rows.groupby(["algorithm_id", "dataset_name"], sort=False):
         entry = entries[key[1]]
-        if group["sample_count"].eq(0).all():
-            if "status" not in group or not group["status"].isin(["failed", "not_applicable"]).all():
-                raise ValueError("Only failed or excluded tasks may omit predictions.")
+        if not _requires_predictions(group, entry):
             continue
-        if key not in artifacts or not group["sample_count"].eq(entry["expected_result_count"]).all():
-            raise ValueError("Missing score artifact or incomplete result coverage.")
+        if key not in artifacts:
+            raise ValueError("Missing score artifact.")
         frame = _read_scores(directory, artifacts.pop(key), entry)
         if entry["task_family"] == "pair":
             threshold = _threshold(group, protocol["threshold_policy"], thresholds)
+            if protocol["threshold_policy"]["mode"] == "validation_f1":
+                _verify_calibration(directory, validation.pop(key, None), entry, threshold, trusted)
             values = _pair_metrics(frame, entry, threshold, trusted)
         else:
             values = _retrieval_metrics(frame, entry, protocol["retrieval_metrics"], trusted)
-        for index, metric, score in group[["metric", "score"]].itertuples():
-            value = values.get(metric)
-            if pd.isna(value) and pd.isna(score):
-                continue
-            if pd.isna(value) or pd.isna(score) or not math.isclose(value, score, rel_tol=1e-10, abs_tol=1e-12):
-                raise ValueError(f"Score replay disagrees with {metric} for {entry['name']}.")
-            rows.at[index, "score"] = value
-    if artifacts:
-        raise ValueError("Unexpected score artifact for an unscored task.")
+        _verify_metrics(rows, group, entry, values)
+    if artifacts or validation or thresholds:
+        raise ValueError("Unexpected score artifact or threshold for an unscored task.")

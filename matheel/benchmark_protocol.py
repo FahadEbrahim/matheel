@@ -274,6 +274,9 @@ def validate_benchmark_protocol(protocol, verify_data=False):
         if entry["name"] in names or not _FINGERPRINT.fullmatch(entry.get("content", {}).get("sha256", "")):
             raise ValueError("Invalid or duplicate frozen dataset entry.")
         names.add(entry["name"])
+        if entry["task_family"] == "pair" and protocol["threshold_policy"]["mode"] == "validation_f1":
+            if not entry.get("validation_content") or (verify_data and not entry.get("validation_path")):
+                raise ValueError("A validation_f1 protocol requires frozen validation data for every pair task.")
         if verify_data and entry["task_family"] == "retrieval":
             _check_retrieval_selection(entry)
         if verify_data:
@@ -324,9 +327,7 @@ def _check_disjoint(entry, group_fields):
 
 def run_benchmark_protocol(protocol, algorithms, output_dir=None, basename="benchmark", *, score_artifact_dir=None):
     """Evaluate methods on verified frozen data, with complete-coverage rankings."""
-    from .calibration import calibrate_threshold
-    from .evaluation import score_pair_dataset
-    from .leaderboard import normalize_leaderboard_manifest, run_leaderboard, write_leaderboard_artifacts
+    from .leaderboard import _run_leaderboard, normalize_leaderboard_manifest, write_leaderboard_artifacts
     from .model_routing import resolve_model_snapshot
 
     validate_benchmark_protocol(protocol, verify_data=True)
@@ -349,8 +350,8 @@ def run_benchmark_protocol(protocol, algorithms, output_dir=None, basename="benc
     if len(set(identities)) != len(identities):
         raise ValueError("Official method configurations must be unique; display-name aliases are not separate methods.")
     runtime_methods = []
-    for method in canonical_methods:
-        runtime = {**method, "similarity_options": dict(method["similarity_options"]), "_configuration_id": method_configuration_id(method)}
+    for method, identity in zip(canonical_methods, identities, strict=True):
+        runtime = {**method, "similarity_options": dict(method["similarity_options"]), "_configuration_id": identity}
         if all(method_exclusion_reason(method, entry) for entry in protocol["datasets"]):
             runtime_methods.append(runtime)
             continue
@@ -361,60 +362,23 @@ def run_benchmark_protocol(protocol, algorithms, output_dir=None, basename="benc
         )
         runtime_methods.append(runtime)
     config["algorithms"] = runtime_methods
-    calibrated = {}
+    validation_paths = {}
     if protocol["threshold_policy"]["mode"] == "validation_f1":
-        # Each dataset can have a distinct held-out validation distribution.
-        for entry, dataset in zip(protocol["datasets"], config["datasets"]):
-            if entry["task_family"] != "pair":
-                continue
-            for method in config["algorithms"]:
-                if method_exclusion_reason(method, entry):
-                    continue
-                options = {**method["similarity_options"], **entry["similarity_options"]}
-                scored = score_pair_dataset(load_pair_dataset(entry["validation_path"]), similarity_options=options,
-                                            opaque_ids=True,
-                                            algorithm=method.get("algorithm_path"), algorithm_options=method.get("algorithm_options"))
-                calibrated[(entry["name"], method["name"])] = calibrate_threshold(scored, score_key="similarity_score")["threshold"]
-    if calibrated:
-        # Evaluate each dataset/method once, then aggregate against the complete protocol.
-        from .leaderboard import _aggregate_leaderboard, _rank_per_dataset
-        reports = []
-        for dataset in config["datasets"]:
-            for method in config["algorithms"]:
-                tuned = {**method, "threshold": calibrated.get((dataset["name"], method["name"]))}
-                if "dataset_exclusions" in tuned:
-                    # This internal child run evaluates only one declared dataset.
-                    tuned["dataset_exclusions"] = {name: reason for name, reason in tuned["dataset_exclusions"].items()
-                                                    if name == dataset["name"]}
-                partial, _ = run_leaderboard({**config, "datasets": [dataset], "algorithms": [tuned]}, score_artifact_dir=score_artifact_dir)
-                partial["per_dataset"]["algorithm_id"] = method["_configuration_id"]
-                partial["per_dataset"]["selected_threshold"] = tuned["threshold"]
-                reports.append(partial)
-        report = reports[0]
-        report["manifest"] = config
-        report["metadata"]["score_artifacts"] = [item for partial in reports for item in partial["metadata"].get("score_artifacts", [])]
-        report["per_dataset"] = _rank_per_dataset(pd.concat([item["per_dataset"] for item in reports], ignore_index=True))
-        report["aggregate"] = _aggregate_leaderboard(report["per_dataset"], config=config)
-        from .benchmark_cards import leaderboard_cards
-        report["cards"] = leaderboard_cards(config)
-    else:
-        report, _ = run_leaderboard(config, score_artifact_dir=score_artifact_dir)
+        validation_paths = {entry["name"]: entry["validation_path"] for entry in protocol["datasets"]
+                            if entry["task_family"] == "pair"}
+    report = _run_leaderboard(config, score_artifact_dir=score_artifact_dir, validation_paths=validation_paths)
     config["algorithms"] = canonical_methods
-    report["manifest"] = config
     from .benchmark_cards import leaderboard_cards
     report["cards"] = leaderboard_cards(config)
-    for method in canonical_methods:
-        selected = report["per_dataset"]["algorithm_name"] == method["name"]
-        report["per_dataset"].loc[selected, "algorithm_id"] = method_configuration_id(method)
-    from .leaderboard import _aggregate_leaderboard
-    report["aggregate"] = _aggregate_leaderboard(report["per_dataset"], config=config)
     public = {**public_benchmark_protocol(protocol), "protocol_id": protocol["protocol_id"]}
     report["metadata"].update(benchmark_id=protocol["benchmark_id"], protocol_id=protocol["protocol_id"],
                               domain=protocol["domain"], result_status="protocol_evaluation", benchmark_protocol=public)
     from .reproducibility import collect_reproducibility_snapshot
     report["metadata"]["reproducibility"] = collect_reproducibility_snapshot(run_configs=[])
-    report["metadata"]["method_configurations"] = {method_configuration_id(method): method_configuration(method) for method in canonical_methods}
-    report["metadata"]["thresholds"] = [{"dataset_name": dataset, "algorithm_name": method, "threshold": value} for (dataset, method), value in calibrated.items()]
+    report["metadata"]["method_configurations"] = {
+        identity: method_configuration(method) for identity, method in zip(identities, canonical_methods, strict=True)
+    }
+    report["metadata"].setdefault("thresholds", [])
     for entry in protocol["datasets"]:
         selected = report["per_dataset"]["dataset_name"] == entry["name"]
         report["per_dataset"].loc[selected, "dataset_fingerprint"] = entry["content"]["sha256"]
@@ -511,7 +475,7 @@ def merge_benchmark_results(protocol, results, output_dir=None, basename="benchm
         frame["benchmark_id"] = protocol["benchmark_id"]
         frame["protocol_id"] = protocol["protocol_id"]
     metadata = {**payloads[0]["metadata"], "result_status": "protocol_evaluation", "method_configurations": configurations}
-    for field in ("thresholds", "execution_failures", "score_artifacts"):
+    for field in ("thresholds", "execution_failures", "score_artifacts", "validation_artifacts"):
         metadata[field] = [item for payload in payloads for item in payload["metadata"].get(field, [])]
     metadata["execution_environments"] = [payload["metadata"].get("reproducibility", {}) for payload in payloads]
     metadata["supervised_executions"] = []
@@ -594,7 +558,7 @@ def validate_benchmark_result(report_or_payload, protocol=None, *, score_artifac
             or not all(isinstance(name, str) and name.strip() for name in names["algorithm_name"])):
         raise ValueError("Result method IDs and display names must have a one-to-one mapping.")
     by_id = dict(names.itertuples(index=False, name=None))
-    for artifact in metadata.get("score_artifacts", []):
+    for artifact in [*metadata.get("score_artifacts", []), *metadata.get("validation_artifacts", [])]:
         filename = str(artifact.get("filename", ""))
         if Path(filename).name != filename or PureWindowsPath(filename).name != filename or not filename.endswith(".csv") or not _FINGERPRINT.fullmatch(str(artifact.get("sha256", ""))):
             raise ValueError("Invalid score artifact filename or fingerprint.")

@@ -92,6 +92,13 @@ Without supplied group annotations, the protocol cannot establish assignment-lev
 independence and must not claim it. Test labels are never used to choose a
 threshold. Methods cannot override protocol thresholds or retrieval `k`.
 
+If calibration fails, Matheel records a failed run for that method and dataset.
+It skips test scoring for that combination and continues with the others. When
+you export scores, keep the held-out files in `metadata.validation_artifacts`
+with the test predictions. Replay refits each threshold and checks the selected
+value before computing test metrics. Older calibrated reports without held-out
+predictions can still undergo structural checks.
+
 Retrieval evaluates every frozen query against every frozen corpus document.
 Unjudged pairs have relevance zero. Score ties use ascending document IDs. MAP
 and MRR use the full ranking; nDCG, precision, and recall use the dataset's frozen
