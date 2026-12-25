@@ -216,11 +216,19 @@ def test_benchmark_cli_round_trip(tmp_path):
     runner = CliRunner()
     frozen = runner.invoke(main, ["benchmark", "freeze", str(manifest_path), "--output", str(protocol_path)])
     assert frozen.exit_code == 0, frozen.output
-    evaluated = runner.invoke(main, ["benchmark", "evaluate", str(protocol_path), str(methods_path), "--output-dir", str(tmp_path / "results"), "--format", "json"])
+    scores = ["--score-artifact-dir", str(tmp_path / "scores")]
+    evaluated = runner.invoke(main, ["benchmark", "evaluate", str(protocol_path), str(methods_path),
+                                     "--output-dir", str(tmp_path / "results"), "--format", "json", *scores])
     assert evaluated.exit_code == 0, evaluated.output
-    validated = runner.invoke(main, ["benchmark", "validate", str(tmp_path / "results" / "benchmark.json")])
-    assert validated.exit_code == 0, validated.output
-    assert json.loads(validated.output)["valid"]
+    validate = ["benchmark", "validate", str(tmp_path / "results" / "benchmark.json")]
+    for flags, level in [([], "structural"), (scores, "score_replay"),
+                         ([*scores, "--protocol", str(protocol_path)], "trusted_dataset_replay")]:
+        validated = runner.invoke(main, [*validate, *flags])
+        assert validated.exit_code == 0, validated.output
+        assert json.loads(validated.output)["validation_level"] == level
+    next((tmp_path / "scores").glob("*.csv")).write_text("changed")
+    rejected = runner.invoke(main, [*validate, *scores])
+    assert rejected.exit_code == 1 and "content fingerprint" in rejected.output
 
 
 def test_pinned_model_executes_snapshot_but_records_portable_configuration(tmp_path, monkeypatch):

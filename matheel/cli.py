@@ -62,6 +62,12 @@ from .visualization import (
     write_scored_pair_explanation,
 )
 
+_PREPROCESS_HELP = (
+    "All modes normalize line endings to LF. Raw preserves other whitespace. "
+    "Trimmed (legacy none) removes trailing whitespace per line and trims the snippet."
+)
+
+
 @click.group()
 @click.version_option(version=__version__, prog_name="matheel")
 def main():
@@ -546,7 +552,7 @@ def datasets_list(task, output_format):
 @click.option("--task-type", help="Filter by dataset domain, such as code_clone.")
 @click.option("--format", "output_format", type=click.Choice(("text", "json")), default="text")
 def datasets_catalog(task_type, output_format):
-    """List datasets with their domain, access method, and source."""
+    """List datasets with their domain, access method, source, and supported tasks."""
     try:
         entries = registered_datasets(task_type=task_type)
     except ValueError as exc:
@@ -555,7 +561,9 @@ def datasets_catalog(task_type, output_format):
         _echo_json([asdict(entry) for entry in entries])
         return
     for entry in entries:
-        click.echo(f"{entry.name}\t{entry.task_type}\t{entry.dataset_kind}\t{entry.access}\t{entry.source_url}")
+        families = ",".join(entry.task_families)
+        pilot = "\tpilot" if entry.pilot else ""
+        click.echo(f"{entry.name}\t{entry.task_type}\t{entry.dataset_kind}\t{entry.access}\t{entry.source_url}\t{families}{pilot}")
 
 
 @datasets_cli.command(name="validate")
@@ -581,23 +589,28 @@ def datasets_catalog(task_type, output_format):
 @click.option("--basename", default="dataset_validation", show_default=True, help="Report artifact filename stem.")
 def datasets_validate(dataset_path, kind, output_format, output_dir, basename):
     """Validate a normalized pair or retrieval dataset."""
-    dataset_kind = _dataset_kind_from_path(dataset_path, kind)
     if output_dir is not None:
         report, artifacts = write_dataset_validation_report(
             dataset_path,
             output_dir,
-            kind=dataset_kind,
+            kind=kind,
             basename=basename,
         )
         _echo_dataset_validation_report_summary(
             _dataset_validation_cli_summary(report, artifacts),
             output_format,
         )
+        if report["error_count"]:
+            raise click.exceptions.Exit(1)
         return
-    if dataset_kind == "pair":
-        summary = _pair_dataset_summary(load_pair_dataset(dataset_path))
-    else:
-        summary = _retrieval_dataset_summary(load_retrieval_dataset(dataset_path))
+    dataset_kind = _dataset_kind_from_path(dataset_path, kind)
+    try:
+        if dataset_kind == "pair":
+            summary = _pair_dataset_summary(load_pair_dataset(dataset_path))
+        else:
+            summary = _retrieval_dataset_summary(load_retrieval_dataset(dataset_path))
+    except (ValueError, OSError) as exc:
+        raise click.ClickException(str(exc)) from exc
     _echo_dataset_summary(summary, output_format)
 
 
@@ -1070,8 +1083,9 @@ def benchmark_freeze_command(manifest_file, output_path, benchmark_id):
 @click.argument("methods_file", type=click.Path(exists=True, dir_okay=False))
 @click.option("--output-dir", required=True, type=click.Path(file_okay=False))
 @click.option("--basename", default="benchmark", show_default=True)
+@click.option("--score-artifact-dir", type=click.Path(file_okay=False), help="Write per-example predictions for replay.")
 @click.option("--format", "output_format", type=click.Choice(("text", "json")), default="text")
-def benchmark_evaluate_command(protocol_file, methods_file, output_dir, basename, output_format):
+def benchmark_evaluate_command(protocol_file, methods_file, output_dir, basename, output_format, score_artifact_dir):
     """Evaluate an algorithms JSON list/object against a frozen protocol."""
     from .benchmark_protocol import load_benchmark_protocol, run_benchmark_protocol
     from .leaderboard import _resolve_relative_paths
@@ -1083,7 +1097,10 @@ def benchmark_evaluate_command(protocol_file, methods_file, output_dir, basename
         if not isinstance(methods, list) or not methods:
             raise ValueError("Methods file must contain a nonempty algorithms list.")
         methods = [_resolve_relative_paths(item, base_dir=methods_path.parent) if isinstance(item, dict) else item for item in methods]
-        report, artifacts = run_benchmark_protocol(load_benchmark_protocol(protocol_file), methods, output_dir=output_dir, basename=basename)
+        report, artifacts = run_benchmark_protocol(
+            load_benchmark_protocol(protocol_file), methods, output_dir=output_dir,
+            basename=basename, score_artifact_dir=score_artifact_dir,
+        )
     except (ValueError, KeyError, OSError) as exc:
         raise click.ClickException(str(exc)) from exc
     _echo_leaderboard_summary(report, artifacts, output_format)
@@ -1092,14 +1109,17 @@ def benchmark_evaluate_command(protocol_file, methods_file, output_dir, basename
 @benchmark_group.command(name="validate")
 @click.argument("result_file", type=click.Path(exists=True, dir_okay=False))
 @click.option("--protocol", "protocol_file", type=click.Path(exists=True, dir_okay=False))
-def benchmark_validate_command(result_file, protocol_file):
-    """Check imported results against their frozen protocol and recomputed ranks."""
+@click.option("--score-artifact-dir", type=click.Path(exists=True, file_okay=False),
+              help="Replay predictions. Add a trusted local --protocol to verify IDs and judgments.")
+def benchmark_validate_command(result_file, protocol_file, score_artifact_dir):
+    """Check imported results, optionally recomputing metrics from score CSVs."""
     from .benchmark_protocol import load_benchmark_protocol, validate_benchmark_result
 
     try:
         payload = json.loads(Path(result_file).read_text(encoding="utf-8"))
         protocol = load_benchmark_protocol(protocol_file) if protocol_file else None
-        result = validate_benchmark_result(payload, protocol=protocol)
+        result = validate_benchmark_result(payload, protocol=protocol, score_artifact_dir=score_artifact_dir)
+        result.setdefault("validation_level", "structural")
     except (ValueError, KeyError, OSError) as exc:
         raise click.ClickException(str(exc)) from exc
     _echo_json(result)
@@ -1216,7 +1236,7 @@ def benchmark_registry_compare_command(registry_file, run_ids, output_path, outp
     type=click.Choice(available_preprocess_modes()),
     default='none',
     show_default=True,
-    help='Preprocess code before scoring.',
+    help=_PREPROCESS_HELP,
 )
 @click.option(
     '--chunking-method',
@@ -1709,6 +1729,7 @@ def compare_suite(
     type=click.Choice(available_preprocess_modes()),
     default="none",
     show_default=True,
+    help=_PREPROCESS_HELP,
 )
 @click.option("--code-language", default="python", show_default=True)
 @click.option(
@@ -1947,6 +1968,7 @@ def evaluate_pairs(
     type=click.Choice(available_preprocess_modes()),
     default="none",
     show_default=True,
+    help=_PREPROCESS_HELP,
 )
 @click.option("--code-language", default="python", show_default=True)
 @click.option(

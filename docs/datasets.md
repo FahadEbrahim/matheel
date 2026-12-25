@@ -22,8 +22,8 @@ Keep dataset meaning separate from evaluation protocol:
 | Field | Meaning | Current values |
 | --- | --- | --- |
 | `task_type` | Dataset domain, based on what its ground truth represents. | `plagiarism`, `code_similarity`, `code_clone`, `ai_authorship`. |
-| `task_family` / `task_families` | Supported evaluation protocol in cards/specs. | `pair`, `retrieval`, or both. |
-| `dataset_kind` | Registered data layout. | `pair_classification`, `retrieval`, `clone_discovery`, `single_snippet_classification`. |
+| `task_family` / `task_families` | Supported evaluation protocols. | Presets use `pair`, `retrieval`, or both. The catalog also lists `clone_discovery` and `single_snippet_classification` for the dedicated research commands. |
+| `dataset_kind` | Primary registered data layout. | `pair_classification`, `retrieval`, `clone_discovery`, `single_snippet_classification`. |
 | `languages`, `granularity`, `ground_truth` | Optional, documented dataset attributes. | Include only values established by the dataset source or annotation procedure. |
 
 Use snake case for domain identifiers and preserve the source's label definition. For example, the CodeXGLUE BigCloneBench pair-classification labels describe code clones. Use the [research commands](research_benchmarks.md) for span-based clone discovery and single-snippet authorship data.
@@ -255,9 +255,11 @@ For package-level dataset support, use the [contributing dataset support](contri
 
 ## Dataset CLI Utilities
 
-Use `matheel datasets list` to inspect registered sources, adapters, and presets:
+Use `matheel datasets catalog` to browse all 12 built-in datasets without downloading data. The six plagiarism presets have `download` access. The six research entries require manual acquisition. The BigCloneBench v2 span evaluation is marked as a pilot. IRPlag appears once with both `pair` and `retrieval` in `task_families`. Use `matheel datasets list` to inspect source handlers, adapters and executable presets.
 
 ```bash
+matheel datasets catalog
+matheel datasets catalog --task-type plagiarism --format json
 matheel datasets list
 matheel datasets list --task retrieval --format json
 ```
@@ -279,6 +281,8 @@ matheel datasets validate tiny_pairs \
 ```
 
 The validation report separates blocking errors from warnings and checks manifests, duplicate ids, missing references, empty files, label coverage, qrel coverage, and basic metadata completeness.
+
+With `--output-dir`, the CLI writes the report and prints the summary before exiting. Validation errors return exit status 1. A clean report or warnings alone return 0. For pairs, `valid_pair_labels`, `invalid_pair_labels` and `missing_pair_labels` account for every row. Empty and whitespace-only labels count as missing. Other values must match the loader's binary label vocabulary.
 
 Python usage:
 
@@ -330,7 +334,9 @@ Dataset tracking uses these fields:
 | --- | --- |
 | `name` | Stable dataset identifier. |
 | `task_type` | High-level task label. Use `plagiarism` for plagiarism-oriented datasets. |
-| `dataset_kind` | Dataset layout, such as `pair_classification` or `retrieval`. |
+| `dataset_kind` | Primary dataset layout, such as `pair_classification` or `retrieval`. |
+| `task_families` | All supported evaluation protocols for this source. |
+| `pilot` | Whether the published evaluation is a pilot. |
 | `languages` | Languages covered by the dataset. |
 | `license` | Dataset license or `unknown`. |
 | `source_url` | Public source page. |
@@ -338,7 +344,7 @@ Dataset tracking uses these fields:
 | `citation` | Citation text or DOI when available. |
 | `notes` | Short caveats about labels, splits, or preprocessing. |
 
-This metadata registry is separate from source/preset loading and starts empty. Register datasets in code only after deciding they should be tracked by Matheel:
+`registered_datasets()` combines registered metadata with public fields from the current presets. Its `dataset_kind` filter checks every supported protocol, so IRPlag appears in both pair and retrieval queries. Use `register_dataset_entry` to add catalog metadata without defining a downloader.
 
 ```python
 from matheel.datasets import register_dataset_entry

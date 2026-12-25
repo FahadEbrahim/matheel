@@ -26,10 +26,29 @@ CODEXGLUE_BCB_URL = "https://github.com/microsoft/CodeXGLUE/tree/main/Code-Code/
 
 SIMILCODE_CATEGORIES = ("identical", "functional", "structural", "different")
 SIMILCODE_CLONE_TYPES = ("type1", "type2", "type3", "type4", "unrelated")
+SIMILCODE_LABEL_VIEWS = ("related", "copies_vs_independent")
+_SIMILCODE_LANGUAGES = {"java": "java", "c#": "csharp", "cs": "csharp", "csharp": "csharp"}
 _CODEXGLUE_TERMS = "Computational Use of Data Agreement (C-UDA) and upstream source terms"
 _SPLITS = {"train": "train", "validation": "valid", "test": "test"}
 _POJ104_GROUP_COUNTS = {"train": 64, "validation": 16, "test": 24}
 _BCB_COUNTS = {"train": 901028, "validation": 415416, "test": 415416}
+
+# The adapters and the research runner share these fixed, publishable task definitions.
+_TASK_FIELDS = {
+    "similcode_pair": {"clone_type_source": "tipos_clon.csv (author-derived)"},
+    "codexglue_bcb_pair": {
+        "granularity": "method", "primary_metric": "f1",
+        "dataset_lineage": "Filtered BigCloneBench derivative used in CodeXGLUE",
+    },
+    "poj104_retrieval": {
+        "relevance_definition": "same problem excluding the query",
+        "ranking_metric": "mean_average_precision_at_r", "exclude_self_matches": True,
+    },
+    "xlcost_retrieval": {
+        "granularity": "program", "text_representation": "space_joined_upstream_tokens",
+        "ranking_metric": "mean_reciprocal_rank",
+    },
+}
 
 
 def register_similarity_datasets(overwrite=False):
@@ -107,6 +126,15 @@ def _json_records(path):
                 yield row
 
 
+def _similcode_language(language):
+    if language is None:
+        return None
+    requested = _SIMILCODE_LANGUAGES.get(str(language).lower().strip())
+    if requested is None:
+        raise ValueError("SimilCode language must be java or csharp.")
+    return requested
+
+
 def adapt_similcode(source_root, destination, dataset_name=None, *, language=None,
                    label_view="related", task_type=None, source_revision="v2.4.0"):
     """Import the 120 original SimilCode cases and separately published clone types.
@@ -115,12 +143,9 @@ def adapt_similcode(source_root, destination, dataset_name=None, *, language=Non
     distinguishes related examples from the unrelated control. In the optional
     copies-versus-independent view, Type 1–3 are positive and Type 4 is negative.
     """
-    if label_view not in {"related", "copies_vs_independent"}:
+    if label_view not in SIMILCODE_LABEL_VIEWS:
         raise ValueError("label_view must be related or copies_vs_independent.")
-    aliases = {"java": "java", "c#": "csharp", "cs": "csharp", "csharp": "csharp"}
-    requested = aliases.get(str(language).lower().strip()) if language is not None else None
-    if language is not None and requested is None:
-        raise ValueError("SimilCode language must be java or csharp.")
+    requested = _similcode_language(language)
     metadata = _dataset_metadata(dataset_name, "similcode", "code_similarity", task_type,
                                  SIMILCODE_URL, "CC BY 4.0", source_revision)
     metadata_path = _select_input(source_root, ("metadata.csv",))
@@ -137,7 +162,7 @@ def adapt_similcode(source_root, destination, dataset_name=None, *, language=Non
     for row in _csv_records(metadata_path, required):
         case_id = _normalize_id(row["case_id"], "case_id")
         category = row["similarity_category"]
-        row_language = aliases.get(row["language"].lower().strip())
+        row_language = _SIMILCODE_LANGUAGES.get(row["language"].lower().strip())
         if case_id in known_cases or category not in SIMILCODE_CATEGORIES or row_language is None:
             raise ValueError(f"Duplicate case or invalid SimilCode category/language: {case_id}.")
         known_cases.add(case_id)
@@ -177,17 +202,16 @@ def adapt_similcode(source_root, destination, dataset_name=None, *, language=Non
         raise ValueError("The selected SimilCode view has no cases.")
     metadata.update(
         adapter="similcode_pair", label_view=label_view, languages=sorted({row["language"] for row in pairs}),
-        complete_source_case_count=len(known_cases), clone_type_source="tipos_clon.csv (author-derived)",
+        complete_source_case_count=len(known_cases), **_TASK_FIELDS["similcode_pair"],
         source_files_sha256={path.name: _sha256(path) for path in (metadata_path, types_path)},
     )
     return write_pair_dataset(destination, list(files.values()), pairs, metadata).root
 
 
-def _poj_file(source, split):
+def _poj_filenames(split):
     base = _SPLITS[split]
-    candidates = tuple(dict.fromkeys((f"{base}.jsonl", f"{split}.jsonl", f"{split}.parquet",
-                                      f"{split}-00000-of-00001.parquet")))
-    return _select_input(source, candidates)
+    return tuple(dict.fromkeys((f"{base}.jsonl", f"{split}.jsonl", f"{split}.parquet",
+                                f"{split}-00000-of-00001.parquet")))
 
 
 def _poj_records(path):
@@ -218,7 +242,7 @@ def adapt_poj104(source_root, destination, dataset_name=None, *, split="test",
                  task_type=None, source_revision=None):
     """Import one official POJ-104 partition from preprocessed JSONL or Parquet."""
     split = _split_name(split)
-    path = _poj_file(source_root, split)
+    path = _select_input(source_root, _poj_filenames(split))
     metadata = _dataset_metadata(dataset_name, f"poj104_{split}", "code_similarity", task_type,
                                  POJ104_URL, _CODEXGLUE_TERMS, source_revision)
     files, queries, corpus, groups, seen = [], [], [], defaultdict(list), set()
@@ -238,8 +262,7 @@ def adapt_poj104(source_root, destination, dataset_name=None, *, split="test",
     official_shape = len(groups) == _POJ104_GROUP_COUNTS[split] and all(len(ids) == 500 for ids in groups.values())
     metadata.update(adapter="poj104_retrieval", split=split, input_format=path.suffix.lstrip("."), problem_count=len(groups),
                     source_files_sha256={path.name: _sha256(path)}, official_split_dimensions=official_shape,
-                    relevance_definition="same problem excluding the query", ranking_metric="mean_average_precision_at_r",
-                    exclude_self_matches=True, languages=["c", "cpp"])
+                    languages=["c", "cpp"], **_TASK_FIELDS["poj104_retrieval"])
     return write_retrieval_dataset(destination, files, queries, corpus, _group_qrels(groups), metadata).root
 
 
@@ -323,8 +346,7 @@ def adapt_xlcost(source_root, destination, dataset_name=None, *, source_language
     metadata.update(
         adapter="xlcost_retrieval", split=split, source_language=source_language,
         target_language=target_language, languages=[source_language, target_language],
-        direction=f"{source_language}_to_{target_language}", granularity="program",
-        text_representation="space_joined_upstream_tokens", ranking_metric="mean_reciprocal_rank",
+        direction=f"{source_language}_to_{target_language}", **_TASK_FIELDS["xlcost_retrieval"],
         problem_overlap_by_partition=overlap, source_files_sha256=source_hashes,
     )
     return write_retrieval_dataset(destination, list(files.values()), list(queries.values()),
@@ -376,8 +398,7 @@ def adapt_codexglue_bcb(source_root, destination, dataset_name=None, *, split="t
              for method_id in sorted(method_ids)]
     pairs = pair_frame.assign(split=split)
     metadata.update(
-        adapter="codexglue_bcb_pair", split=split, languages=["java"], granularity="method",
-        dataset_lineage="Filtered BigCloneBench derivative used in CodeXGLUE", primary_metric="f1",
+        adapter="codexglue_bcb_pair", split=split, languages=["java"], **_TASK_FIELDS["codexglue_bcb_pair"],
         shared_methods_by_partition=overlap,
         duplicate_ordered_pairs=int(pairs.duplicated(subset=["left_id", "right_id"]).sum()),
         official_split_dimensions=len(pairs) == _BCB_COUNTS[split],

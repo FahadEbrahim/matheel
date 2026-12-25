@@ -6,20 +6,17 @@ Missing candidates are absent from the ranking, never synthesized as zero ties.
 """
 
 from collections import Counter, defaultdict
-from copy import deepcopy
 import heapq
-import math
 from time import perf_counter
 
 import pandas as pd
 
-from .algorithms import prepare_algorithm_dataset, resolve_pair_algorithm, score_pair_with_algorithm
 from .datasets import RetrievalDataset, load_code_texts, load_retrieval_dataset
 from .evaluation import (
-    _prepare_builtin_scoring_context,
-    _preprocess_algorithm_texts,
+    _check_score_column,
+    _dataset_scorer,
+    _finite_score,
     _qrels_lookup,
-    _score_builtin_pair,
     retrieval_ranking_metrics,
 )
 
@@ -62,59 +59,6 @@ def _universe(dataset, exclude_self_matches):
     return queries, documents, query_files, document_files, full_count
 
 
-def _preparation_dataset(dataset):
-    # Preparation can inspect source identities/text, but not evaluation truth.
-    def source_table(frame, columns):
-        table = frame.loc[:, [name for name in columns if name in frame]].copy()
-        table.attrs = {}
-        return table
-
-    metadata_fields = {"name", "task_type", "dataset_kind", "language", "languages",
-                       "granularity", "license", "source_url", "source_revision"}
-    qrels = source_table(dataset.qrels, ("query_id", "document_id", "relevance")).iloc[:0].copy()
-    return RetrievalDataset(
-        root=dataset.root,
-        files=source_table(dataset.files, ("file_id", "file_path", "language")),
-        queries=source_table(dataset.queries, ("query_id", "file_id")),
-        corpus=source_table(dataset.corpus, ("document_id", "file_id")),
-        qrels=qrels,
-        metadata={key: deepcopy(value) for key, value in dataset.metadata.items() if key in metadata_fields},
-    )
-
-
-class _Stage:
-    def __init__(self, dataset, texts, options, query_files, document_files,
-                 scorer=None, algorithm=None, algorithm_options=None):
-        if scorer is not None and algorithm is not None:
-            raise ValueError("Use either scorer or algorithm, not both.")
-        self.scorer = scorer
-        self.algorithm = resolve_pair_algorithm(algorithm) if algorithm is not None else None
-        self.options = dict(algorithm_options or {})
-        self.texts = _preprocess_algorithm_texts(texts, options) if self.algorithm is not None else texts
-        self.context = (prepare_algorithm_dataset(self.algorithm, _preparation_dataset(dataset), algorithm_options=self.options,
-                                                 prepared_texts=self.texts)
-                        if self.algorithm is not None else None)
-        if scorer is None and self.algorithm is None:
-            self.context = _prepare_builtin_scoring_context(
-                texts, options, query_file_ids=set(query_files), document_file_ids=set(document_files),
-                precompute_multivector=False,
-            )
-
-    def score(self, row):
-        left, right = row["query_file_id"], row["document_file_id"]
-        if self.algorithm is not None:
-            score = score_pair_with_algorithm(self.texts[left], self.texts[right], self.algorithm,
-                                              algorithm_options=self.options, dataset_context=self.context, row=row)
-        elif self.scorer is not None:
-            score = self.scorer(self.texts[left], self.texts[right], row)
-        else:
-            score = _score_builtin_pair(self.context, left, right, left_is_query=True)
-        score = float(score)
-        if not math.isfinite(score):
-            raise ValueError("Retrieval stages must return finite scores.")
-        return score
-
-
 class _Candidate:
     __slots__ = ("score", "document_id", "row")
 
@@ -126,28 +70,34 @@ class _Candidate:
         return self.score < other.score or (self.score == other.score and self.document_id > other.document_id)
 
 
-def _select(dataset, texts, count, options, scorer, exclude_self_matches):
+def _top_candidates(query, documents, count, exclude_self_matches, score):
+    heap = []
+    for document in documents:
+        if exclude_self_matches and str(query["file_id"]) == str(document["file_id"]):
+            continue
+        row = {"query_id": str(query["query_id"]), "document_id": str(document["document_id"]),
+               "query_file_id": str(query["file_id"]), "document_file_id": str(document["file_id"])}
+        candidate = _Candidate(_finite_score(score(row)), row)
+        if len(heap) < count:
+            heapq.heappush(heap, candidate)
+        elif heap[0] < candidate:
+            heapq.heapreplace(heap, candidate)
+    for rank, candidate in enumerate(sorted(heap, key=lambda item: (-item.score, item.document_id)), 1):
+        yield {**candidate.row, "candidate_score": candidate.score, "candidate_rank": rank}
+
+
+def _select(dataset, texts, count, options, scorer, exclude_self_matches, opaque_ids):
     queries, documents, query_files, document_files, full_count = _universe(dataset, exclude_self_matches)
     started = perf_counter()
-    stage = (_Stage(dataset, texts, options, query_files.values(), document_files.values(), scorer=scorer)
-             if queries and documents and full_count else None)
     selected = []
-    for query in queries:
-        heap = []
-        for document in documents:
-            if exclude_self_matches and str(query["file_id"]) == str(document["file_id"]):
-                continue
-            row = {"query_id": str(query["query_id"]), "document_id": str(document["document_id"]),
-                   "query_file_id": str(query["file_id"]), "document_file_id": str(document["file_id"])}
-            # Candidate scorers receive identifiers, never relevance labels.
-            score = stage.score(row)
-            candidate = _Candidate(score, row)
-            if len(heap) < count:
-                heapq.heappush(heap, candidate)
-            elif heap[0] < candidate:
-                heapq.heapreplace(heap, candidate)
-        for rank, candidate in enumerate(sorted(heap, key=lambda item: (-item.score, item.document_id)), 1):
-            selected.append({**candidate.row, "candidate_score": candidate.score, "candidate_rank": rank})
+    if full_count:
+        with _dataset_scorer(
+            dataset, texts, options, query_file_ids=query_files.values(),
+            document_file_ids=document_files.values(), scorer=scorer,
+            opaque_ids=opaque_ids, precompute_multivector=False,
+        ) as (score, _):
+            for query in queries:
+                selected.extend(_top_candidates(query, documents, count, exclude_self_matches, score))
     frame = pd.DataFrame(selected, columns=["query_id", "document_id", "query_file_id", "document_file_id",
                                             "candidate_score", "candidate_rank"])
     frame.attrs["retrieval"] = {
@@ -159,7 +109,7 @@ def _select(dataset, texts, count, options, scorer, exclude_self_matches):
 
 
 def select_retrieval_candidates(dataset, candidate_count=100, *, similarity_options=None,
-                                scorer=None, exclude_self_matches=False):
+                                scorer=None, exclude_self_matches=False, opaque_ids=False):
     """Select exact top-N cheap scores per query, with ascending document-ID ties.
 
     Defaults to the existing LCS scorer. First-stage storage is O(Q*N), without
@@ -168,7 +118,7 @@ def select_retrieval_candidates(dataset, candidate_count=100, *, similarity_opti
     dataset = _load(dataset)
     count = _candidate_count(candidate_count)
     options = dict(similarity_options or {"feature_weights": {"lcs": 1.0}})
-    return _select(dataset, load_code_texts(dataset), count, options, scorer, exclude_self_matches)
+    return _select(dataset, load_code_texts(dataset), count, options, scorer, exclude_self_matches, opaque_ids)
 
 
 def candidate_recall_diagnostics(dataset, candidates, *, exclude_self_matches=False):
@@ -217,7 +167,7 @@ def candidate_recall_diagnostics(dataset, candidates, *, exclude_self_matches=Fa
 def score_two_stage_retrieval_dataset(
     dataset, candidate_count=100, *, candidate_similarity_options=None, similarity_options=None,
     candidate_scorer=None, scorer=None, algorithm=None, algorithm_options=None,
-    exclude_self_matches=False, score_column="similarity_score",
+    exclude_self_matches=False, score_column="similarity_score", opaque_ids=False,
 ):
     """Rerank only selected candidates using existing built-in or custom scorers.
 
@@ -225,22 +175,25 @@ def score_two_stage_retrieval_dataset(
     This is a distinct pipeline experiment, not an exhaustive frozen-v1 run.
     """
     dataset = _load(dataset)
+    _check_score_column(score_column, dataset, two_stage=True)
     count = _candidate_count(candidate_count)
     texts = load_code_texts(dataset)
     candidate_options = dict(candidate_similarity_options or {"feature_weights": {"lcs": 1.0}})
-    candidates = _select(dataset, texts, count, candidate_options, candidate_scorer, exclude_self_matches)
+    candidates = _select(dataset, texts, count, candidate_options, candidate_scorer, exclude_self_matches, opaque_ids)
     options = dict(similarity_options or {"feature_weights": {"levenshtein": 1.0}})
     lookup = _qrels_lookup(dataset.qrels)
     rows = []
     started = perf_counter()
-    stage = (_Stage(dataset, texts, options, candidates["query_file_id"], candidates["document_file_id"],
-                    scorer=scorer, algorithm=algorithm, algorithm_options=algorithm_options)
-             if not candidates.empty else None)
-    for candidate in candidates.to_dict("records"):
-        score = stage.score(candidate)
-        row = {**candidate, "relevance": float(lookup.get((candidate["query_id"], candidate["document_id"]), 0.0))}
-        row[score_column] = score
-        rows.append(row)
+    if not candidates.empty:
+        with _dataset_scorer(
+            dataset, texts, options, query_file_ids=candidates["query_file_id"],
+            document_file_ids=candidates["document_file_id"], scorer=scorer, algorithm=algorithm,
+            algorithm_options=algorithm_options, opaque_ids=opaque_ids, precompute_multivector=False,
+        ) as (score, _):
+            for candidate in candidates.to_dict("records"):
+                value = _finite_score(score(candidate))
+                key = (candidate["query_id"], candidate["document_id"])
+                rows.append({**candidate, "relevance": float(lookup.get(key, 0.0)), score_column: value})
     scored = pd.DataFrame(rows, columns=[*candidates.columns, "relevance", score_column])
     scored.attrs["retrieval"] = {
         **candidates.attrs["retrieval"], "similarity_options": options,

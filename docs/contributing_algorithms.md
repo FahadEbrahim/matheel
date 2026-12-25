@@ -24,6 +24,35 @@ matheel compare sample_pairs.zip --algorithm-path my_algorithm.py
 
 The generated module exposes `score_pair(code_a, code_b, dataset_context=None, row=None, **kwargs)`. It may also define `prepare_dataset(dataset, prepared_texts=None, **kwargs)` for reusable context.
 
+## Dataset scoring callbacks
+
+Use `prepared_texts[file_id]` for corpus-wide preparation. It contains the same
+preprocessed text that `score_pair` receives. During evaluation, `prepare_dataset`
+gets a separate dataset view with an empty `pairs` or `qrels` table. Its
+`files` table points to temporary text files under `dataset.root`. Those paths
+expire when scoring ends. Retrieval views also include the query and document
+IDs and their file IDs. The view retains the dataset language when available.
+
+Both algorithm modules and plain scorer callbacks receive a fresh `row` for
+each comparison.
+
+| Task | Callback fields |
+| --- | --- |
+| Pair classification | `left_id`, `right_id` |
+| Retrieval and candidate selection | `query_id`, `document_id`, `query_file_id`, `document_file_id` |
+| Reranking | Retrieval fields plus `candidate_rank` and `candidate_score` |
+
+Leaderboards and frozen threshold calibration use opaque IDs. Direct Python
+evaluation retains source IDs for compatibility. Pass `opaque_ids=True` to
+exercise the leaderboard behavior locally. Use IDs only to look up data within
+one scoring run. The returned scores retain the original IDs and judgments.
+Choose a `score_column` distinct from identifier, judgment and candidate fields.
+
+These controls reduce accidental leakage. Python callbacks still run with the
+caller's permissions. Run only trusted modules in this process. Independent
+verification requires an isolated scoring environment with no access to the
+original dataset or judgments.
+
 ## Custom Algorithm Checklist
 
 - Return a finite numeric score where larger means more similar.

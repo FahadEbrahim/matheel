@@ -13,6 +13,7 @@ from .calibration import calibration_report
 from .datasets import dataset_task_type, load_pair_datasets, load_retrieval_datasets, normalize_dataset_task_type
 from .evaluation import evaluate_pair_dataset, evaluate_retrieval_dataset
 from .leaderboard_presets import get_leaderboard_algorithm_preset
+from .model_routing import resolve_model_snapshot
 from ._path_utils import path_name
 from .reproducibility import collect_reproducibility_snapshot, write_reproducibility_snapshot
 from .task_eligibility import (
@@ -121,43 +122,88 @@ def normalize_leaderboard_manifest(manifest, base_dir=None):
 
 def run_leaderboard(manifest, output_dir=None, basename="leaderboard", *, score_artifact_dir=None):
     config = normalize_leaderboard_manifest(manifest) if not _is_normalized_manifest(manifest) else manifest
+    report = _run_leaderboard(config, score_artifact_dir=score_artifact_dir, validation_paths={})
+    artifacts = None
+    if output_dir is not None:
+        artifacts = write_leaderboard_artifacts(report, output_dir, basename=basename)
+    return report, artifacts
+
+
+def _validation_threshold(path, dataset, method, score_artifact_dir):
+    from .calibration import calibrate_threshold
+    from .datasets import load_pair_dataset
+    from .evaluation import score_pair_dataset
+
+    scored = score_pair_dataset(
+        load_pair_dataset(path), similarity_options=_leaderboard_similarity_options(dataset, method),
+        algorithm=method.get("algorithm_path"), algorithm_options=method.get("algorithm_options"), opaque_ids=True,
+    )
+    threshold = calibrate_threshold(scored, score_key="similarity_score")["threshold"]
+    artifact = _write_score_artifact(scored, dataset, method, score_artifact_dir, validation=True)
+    return threshold, artifact
+
+
+def _run_method(config, dataset, method, validation_path, score_artifact_dir):
+    """Apply exclusions before calibration, and isolate failures to one run."""
+    family = dataset["task_family"]
+    reason = method_exclusion_reason(method, dataset)
+    if reason:
+        load = load_pair_datasets if family == "pair" else load_retrieval_datasets
+        dataset["domain"] = dataset_task_type(load(dataset["spec"]))
+        return [
+            {**_leaderboard_row(family, dataset, method, metric, None, 0),
+             "status": "not_applicable", "not_applicable_reason": reason, "elapsed_seconds": 0.0}
+            for metric in config[f"{family}_metrics"]
+        ], None
+
+    calibration = started = None
+    try:
+        if validation_path:
+            calibration = _validation_threshold(validation_path, dataset, method, score_artifact_dir)
+            method = {**method, "threshold": calibration[0]}
+        started = perf_counter()
+        options = {} if score_artifact_dir is None else {"score_artifact_dir": score_artifact_dir}
+        rows = _evaluate_leaderboard_run(config, dataset, method, **options)
+    except Exception as exc:
+        if not config.get("continue_on_error"):
+            raise
+        error = (f"Validation calibration failed ({type(exc).__name__})."
+                 if started is None else f"{type(exc).__name__}: {exc}")
+        calibration = None
+        rows = [
+            {**_leaderboard_row(family, dataset, method, metric, None, 0), "error": error, "status": "failed"}
+            for metric in config[f"{family}_metrics"]
+        ]
+    elapsed = 0.0 if started is None else perf_counter() - started
+    for row in rows:
+        row["elapsed_seconds"] = elapsed
+        if calibration:
+            row["selected_threshold"] = calibration[0]
+    return rows, calibration
+
+
+def _run_leaderboard(config, *, score_artifact_dir, validation_paths):
     _validate_unique_names(config["datasets"], "dataset")
     _validate_unique_names(config["algorithms"], "algorithm")
     _validate_dataset_exclusion_names(config["algorithms"], config["datasets"])
-    rows = []
-    score_artifacts = []
-    for dataset_config in config["datasets"]:
-        for algorithm_config in config["algorithms"]:
-            reason = method_exclusion_reason(algorithm_config, dataset_config)
-            if reason:
-                load = load_pair_datasets if dataset_config["task_family"] == "pair" else load_retrieval_datasets
-                dataset_config["domain"] = dataset_task_type(load(dataset_config["spec"]))
-                metrics = config["pair_metrics" if dataset_config["task_family"] == "pair" else "retrieval_metrics"]
-                rows.extend({**_leaderboard_row(dataset_config["task_family"], dataset_config, algorithm_config, metric, None, 0),
-                             "status": "not_applicable", "not_applicable_reason": reason, "elapsed_seconds": 0.0}
-                            for metric in metrics)
-                continue
-            started = perf_counter()
-            try:
-                if score_artifact_dir is None:
-                    run_rows = _evaluate_leaderboard_run(config, dataset_config, algorithm_config)
-                else:
-                    run_rows = _evaluate_leaderboard_run(config, dataset_config, algorithm_config, score_artifact_dir=score_artifact_dir)
-            except Exception as exc:
-                if not config.get("continue_on_error"):
-                    raise
-                metrics = config["pair_metrics" if dataset_config["task_family"] == "pair" else "retrieval_metrics"]
-                run_rows = [
-                    {**_leaderboard_row(dataset_config["task_family"], dataset_config, algorithm_config, metric, None, 0),
-                     "error": f"{type(exc).__name__}: {exc}", "status": "failed"}
-                    for metric in metrics
-                ]
-            elapsed = perf_counter() - started
-            for row in run_rows:
-                row["elapsed_seconds"] = elapsed
-                score_artifact = row.pop("_score_artifact", None)
-                if score_artifact is not None and score_artifact not in score_artifacts:
-                    score_artifacts.append(score_artifact)
+    rows, score_artifacts = [], []
+    thresholds, validation_artifacts = [], []
+    for dataset in config["datasets"]:
+        for method in config["algorithms"]:
+            run_rows, calibration = _run_method(
+                config, dataset, method, validation_paths.get(dataset["name"]), score_artifact_dir,
+            )
+            if calibration:
+                threshold, artifact = calibration
+                thresholds.append({"dataset_name": dataset["name"], "algorithm_name": method["name"],
+                                   "threshold": threshold})
+                if artifact is not None:
+                    validation_artifacts.append(artifact)
+            # All metrics for the run share one set of predictions.
+            for index, row in enumerate(run_rows):
+                artifact = row.pop("_score_artifact", None)
+                if index == 0 and artifact is not None:
+                    score_artifacts.append(artifact)
             rows.extend(run_rows)
     per_dataset = _rank_per_dataset(pd.DataFrame(rows))
     aggregate = _aggregate_leaderboard(per_dataset, config=config)
@@ -176,10 +222,9 @@ def run_leaderboard(manifest, output_dir=None, basename="leaderboard", *, score_
         "per_dataset": per_dataset,
         "aggregate": aggregate,
     }
-    artifacts = None
-    if output_dir is not None:
-        artifacts = write_leaderboard_artifacts(report, output_dir, basename=basename)
-    return report, artifacts
+    if validation_paths:
+        report["metadata"].update(thresholds=thresholds, validation_artifacts=validation_artifacts)
+    return report
 
 
 def leaderboard_payload(report):
@@ -281,6 +326,16 @@ def _evaluate_leaderboard_run(manifest, dataset_config, algorithm_config, *, sco
     return _evaluate_retrieval_leaderboard_run(manifest, dataset_config, algorithm_config, score_artifact_dir=score_artifact_dir)
 
 
+def _pair_leaderboard_metrics(scored, metrics):
+    """Compute the same optional curve metrics for live and replayed scores."""
+    metrics = dict(metrics)
+    try:
+        summary = calibration_report(scored, score_key="similarity_score", label_key="label")["summary"]
+    except ValueError:
+        return metrics
+    return {**metrics, "auroc": summary["auroc"], "average_precision": summary["average_precision"]}
+
+
 def _evaluate_pair_leaderboard_run(manifest, dataset_config, algorithm_config, *, score_artifact_dir=None):
     dataset = load_pair_datasets(dataset_config["spec"])
     dataset_config["domain"] = dataset_task_type(dataset)
@@ -290,15 +345,9 @@ def _evaluate_pair_leaderboard_run(manifest, dataset_config, algorithm_config, *
         similarity_options=_leaderboard_similarity_options(dataset_config, algorithm_config),
         algorithm=algorithm_config.get("algorithm_path"),
         algorithm_options=algorithm_config.get("algorithm_options"),
+        opaque_ids=True,
     )
-    metrics = dict(metrics)
-    try:
-        calibration = calibration_report(scored, score_key="similarity_score", label_key="label")
-    except ValueError:
-        calibration = None
-    if calibration is not None:
-        metrics["auroc"] = calibration["summary"]["auroc"]
-        metrics["average_precision"] = calibration["summary"]["average_precision"]
+    metrics = _pair_leaderboard_metrics(scored, metrics)
     artifact = _write_score_artifact(scored, dataset_config, algorithm_config, score_artifact_dir)
     return [
         {**_leaderboard_row(
@@ -330,6 +379,7 @@ def _evaluate_retrieval_leaderboard_run(manifest, dataset_config, algorithm_conf
         similarity_options=_leaderboard_similarity_options(dataset_config, algorithm_config),
         algorithm=algorithm_config.get("algorithm_path"),
         algorithm_options=algorithm_config.get("algorithm_options"),
+        opaque_ids=True,
         **metric_options,
         **(retrieval_options or {}),
     )
@@ -351,7 +401,7 @@ def _evaluate_retrieval_leaderboard_run(manifest, dataset_config, algorithm_conf
 
 
 
-def _write_score_artifact(scored, dataset_config, algorithm_config, output_dir):
+def _write_score_artifact(scored, dataset_config, algorithm_config, output_dir, *, validation=False):
     if output_dir is None:
         return None
     safe_columns = {
@@ -366,6 +416,8 @@ def _write_score_artifact(scored, dataset_config, algorithm_config, output_dir):
     identity = _algorithm_identity(algorithm_config)
     dataset_id = hashlib.sha256(dataset_config["name"].encode()).hexdigest()[:12]
     filename = f"{dataset_id}_{identity[:20]}_{dataset_config['task_family']}.csv"
+    if validation:
+        filename = "validation_" + filename
     target = Path(output_dir)
     target.mkdir(parents=True, exist_ok=True)
     path = target / filename
@@ -376,10 +428,13 @@ def _write_score_artifact(scored, dataset_config, algorithm_config, output_dir):
             "rows": len(frame), "columns": list(frame.columns)}
 
 def _leaderboard_similarity_options(dataset_config, algorithm_config):
-    return {
+    options = {
         **algorithm_config["similarity_options"],
         **dataset_config.get("similarity_options", {}),
     }
+    return resolve_model_snapshot(
+        options, algorithm_config.get("model_revision"), custom=bool(algorithm_config.get("algorithm_path"))
+    )
 
 
 def _leaderboard_row(task_family, dataset_config, algorithm_config, metric, value, sample_count):
@@ -523,7 +578,7 @@ def _normalize_leaderboard_algorithm(item, index=1, base_dir=None):
         "similarity_options": options,
         "threshold": payload.get("threshold"),
         "k": payload.get("k"),
-        **({"model_revision": payload["model_revision"]} if payload.get("model_revision") else {}),
+        **({"model_revision": payload["model_revision"]} if payload.get("model_revision") is not None else {}),
         **({"task_eligibility": normalize_task_eligibility(payload["task_eligibility"])} if "task_eligibility" in payload else {}),
         **({"dataset_exclusions": normalize_dataset_exclusions(payload["dataset_exclusions"])} if "dataset_exclusions" in payload else {}),
         **({"retrieval_options": normalize_retrieval_options(payload["retrieval_options"])} if "retrieval_options" in payload else {}),

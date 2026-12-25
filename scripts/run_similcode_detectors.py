@@ -10,9 +10,8 @@ from tempfile import TemporaryDirectory
 import pandas as pd
 
 from matheel import __version__
-from matheel.datasets import adapt_pair_dataset, load_pair_dataset
 from matheel.evaluation import pair_classification_metrics, score_pair_dataset
-from matheel.similarity_benchmark import _gzip_csv, _hash, _normalized_content_sha256
+from matheel.similarity_benchmark import _PAIR_COLUMNS, _gzip_csv, _hash, _prepare_similarity_dataset
 from matheel.similarity_datasets import similcode_score_slices
 
 
@@ -21,6 +20,7 @@ def main():
     parser.add_argument("source", type=Path, help="Extracted original SimilCode release directory.")
     parser.add_argument("output", type=Path)
     parser.add_argument("--language", required=True, choices=("java", "csharp"))
+    parser.add_argument("--expected-dataset-sha256", help="Trusted normalized dataset fingerprint.")
     parser.add_argument("--jplag-jar", type=Path, required=True)
     parser.add_argument("--java-path", type=Path, required=True)
     parser.add_argument("--dolos-prefix", type=Path)
@@ -37,16 +37,18 @@ def main():
         methods.append(("dolos", {**options, "dolos_path": str(args.dolos_prefix), "node_path": str(args.node_path)}))
 
     with TemporaryDirectory(prefix="similcode-detectors-") as work, TemporaryDirectory(dir=args.output) as staging:
-        prepared = adapt_pair_dataset(args.source, adapter="similcode_pair", destination=Path(work) / "dataset",
-                                      adapter_options=options)
-        dataset = load_pair_dataset(prepared)
+        dataset, metadata, fingerprint = _prepare_similarity_dataset(
+            "similcode_pair", args.source, Path(work) / "dataset",
+            {**options, "label_view": "related", "source_revision": "v2.4.0"}, args.expected_dataset_sha256,
+        )
+        public_columns = {*_PAIR_COLUMNS["similcode_pair"], "similarity_score"}
         results, scored_frames, sliced_frames = [], [], []
         for method, configuration in methods:
             scored = score_pair_dataset(dataset, algorithm=f"matheel.external_detectors.{method}",
                                         algorithm_options=configuration)
             results.append({"name": method, "configuration": scored.attrs["algorithm_options"],
                             "metrics": pair_classification_metrics(scored, threshold=0.5)})
-            raw = scored.assign(method=method)
+            raw = scored.loc[:, scored.columns.isin(public_columns)].assign(method=method)
             raw.attrs = {}
             scored_frames.append(raw)
             sliced_frames.append(similcode_score_slices(raw).assign(method=method))
@@ -56,8 +58,8 @@ def main():
             pd.concat(scored_frames, ignore_index=True).to_csv(handle, index=False)
         pd.concat(sliced_frames, ignore_index=True).to_csv(slices, index=False)
         report = {
-            "benchmark_schema_version": 1, "task_family": "pair", "dataset": dataset.metadata,
-            "dataset_sha256": _normalized_content_sha256(dataset, "pair"),
+            "benchmark_schema_version": 1, "task_family": "pair", "dataset": metadata,
+            "dataset_sha256": fingerprint,
             "normalized_fingerprint_schema": "manifest-bytes-and-files-v1",
             "matheel_version": __version__, "runtime": {"python": platform.python_version(), "pandas": pd.__version__},
             "implementation_sha256": {Path(__file__).name: _hash(Path(__file__))},

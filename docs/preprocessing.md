@@ -9,8 +9,15 @@ Preprocessing modifies code text before lexical, semantic, or code-aware scoring
 
 ## Supported Modes
 
+- `raw`
+  Converts CRLF and CR to LF. Keeps leading spaces, indentation, trailing spaces,
+  blank lines and the final newline. It operates on decoded source text.
+- `trimmed`
+  Converts line endings to LF, strips trailing whitespace from each line and
+  trims both ends of the entire snippet. Interior blank lines remain.
 - `none`
-  Keeps the original code except for trailing-whitespace cleanup and final trimming.
+  The legacy default for built-in methods and algorithm modules. It performs
+  the same cleanup as `trimmed` and keeps existing benchmark identities stable.
 - `normalize`
   Normalizes newlines, trims trailing whitespace, and removes blank lines.
 - `basic`
@@ -65,10 +72,21 @@ See [Tokenization and preprocessing limits](tokenization.md) for the token strea
 
 ## When To Use It
 
-- Use `none` when formatting, comments, or whitespace are meaningful for your task.
+- Use `raw` when formatting and whitespace are meaningful for your task.
+- Use `trimmed` to ignore trailing whitespace and padding around the snippet.
 - Use `normalize` when you want stable layout without removing comments.
 - Use `basic` for most code-similarity runs where comments and formatting should not dominate.
 - Use `advanced` when you need stronger normalization across identifier renames and literal changes.
+
+Choose the same explicit mode in Python, the CLI and Gradio when comparing
+results. In Gradio, enable **Preprocessing** under **Advanced preparation**
+before choosing a mode. Plain Python `scorer=` callbacks receive source text
+by default and honor explicit `raw` and `trimmed` selections.
+
+The [research benchmark](research_benchmarks.md) uses `raw` inputs for
+Levenshtein and character TF-IDF and `trimmed` for Winnowing. Earlier reports
+called both pair methods `none`. To reproduce those scores with generic
+evaluation, select the corresponding explicit mode.
 
 ## Python Example
 

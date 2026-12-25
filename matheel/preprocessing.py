@@ -332,7 +332,7 @@ _GENERIC_BLOCK_COMMENT_MARKERS = (("/*", "*/"), ("--[[", "]]"))
 
 
 def available_preprocess_modes():
-    return ("none", "normalize", "basic", "advanced")
+    return ("none", "normalize", "basic", "advanced", "raw", "trimmed")
 
 
 def available_preprocess_languages():
@@ -606,10 +606,14 @@ def canonicalize_identifiers(text):
 
 
 def preprocess_code(text, mode="none", language=None):
+    """Normalize CRLF/CR to LF. Raw retains all other whitespace, none keeps legacy trimming."""
     selected_mode = (mode or "none").strip().lower()
+    if selected_mode == "raw":
+        return normalize_newlines(text)
+
     value = trim_trailing_whitespace(text)
 
-    if selected_mode == "none":
+    if selected_mode in {"none", "trimmed"}:
         return value.strip()
 
     if selected_mode == "normalize":

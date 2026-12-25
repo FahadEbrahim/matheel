@@ -28,7 +28,13 @@ matheel benchmark-similarity codexglue_bcb_pair ./data/codexglue-bcb ./runs/code
   --split test
 ```
 
-The benchmark command leaves normalized source files in the run directory. Share its source-free metrics, scored rows, configuration, and fingerprints under the applicable data terms. Keep the `dataset/` directory local. Tune a binary threshold on validation data before passing it to a test run. For a smaller smoke test, record the selected population as its own run. Use `benchmark-similarity` for the full POJ-104 scope. The generic Gradio retrieval form retains every scored candidate and is intended for smaller uploads.
+For raw inputs, the command prepares a private `dataset/` directory under the run directory. It reads an existing normalized dataset in place. Before scoring, it checks the declared adapter, split, requested revision, languages, XLCoST direction and SimilCode label view where applicable. The split aliases `dev`, `val` and `valid` select `validation`. SimilCode has one population with optional language and label filters.
+
+To replay a run, use the same options and pass the `dataset_sha256` value from a trusted `results.json` to `--expected-dataset-sha256` (Python `expected_dataset_sha256`). This checks the bytes of the normalized manifests and code files before scoring. A revision supplied with raw input records the upstream version you declare. It does not authenticate the download.
+
+Share only `results.json` and the files listed under its `artifacts` key, subject to the dataset terms. Keep `dataset/` local. The exports retain public identifiers, labels, scores, adapter-specific slice fields and provenance. Use public IDs and revision strings without paths or source text. Custom columns and free-form metadata stay private. Review older exports made with custom fields before sharing them.
+
+Tune a binary threshold on validation data before passing it to a test run. For a smaller smoke test, record the selected population as its own run. Use `benchmark-similarity` for the full POJ-104 scope. The generic Gradio retrieval form retains every scored candidate and is intended for smaller uploads.
 
 ## Clone discovery
 

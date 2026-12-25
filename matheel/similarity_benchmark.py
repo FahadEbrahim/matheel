@@ -7,6 +7,7 @@ import io
 import json
 import math
 import platform
+import re
 from collections import defaultdict
 from contextlib import contextmanager
 from importlib.metadata import version
@@ -19,12 +20,25 @@ from rapidfuzz.distance import Levenshtein
 
 from . import __version__
 from .calibration import _threshold_metrics
-from .datasets import adapt_pair_dataset, adapt_retrieval_dataset, load_code_texts, load_pair_dataset, load_retrieval_dataset
+from .datasets import (
+    _is_pair_dataset_root, _is_retrieval_dataset_root, adapt_pair_dataset, adapt_retrieval_dataset,
+    get_dataset_entry, load_code_texts, load_pair_dataset, load_retrieval_dataset,
+)
 from .evaluation import score_pair_dataset
-from .similarity_datasets import similcode_score_slices
+from .similarity_datasets import (
+    SIMILCODE_CATEGORIES, SIMILCODE_CLONE_TYPES, SIMILCODE_LABEL_VIEWS, _SPLITS, _TASK_FIELDS,
+    _poj_filenames, _similcode_language, _split_name, similcode_score_slices,
+)
 
 SIMILARITY_BENCHMARK_ADAPTERS = ("similcode_pair", "codexglue_bcb_pair", "poj104_retrieval", "xlcost_retrieval")
-_PAIR_ADAPTERS = SIMILARITY_BENCHMARK_ADAPTERS[:2]
+_PAIR_COLUMNS = {
+    "codexglue_bcb_pair": ["left_id", "right_id", "label", "split"],
+    "similcode_pair": [
+        "left_id", "right_id", "label", "case_id", "language", "reference_group",
+        "similarity_category", "clone_type", "expected_similarity_min", "expected_similarity_max",
+    ],
+}
+_PUBLIC_ID = re.compile(r"\w[\w.:+-]*")
 _TFIDF_OPTIONS = {
     "analyzer": "char", "ngram_range": (3, 5), "min_df": 1, "max_features": 50000,
     "lowercase": False, "norm": "l2", "sublinear_tf": True,
@@ -46,6 +60,147 @@ def _normalized_content_sha256(dataset, task):
     return digest.hexdigest()
 
 
+def _check_ids(values, field):
+    if any(not isinstance(value, str) or not _PUBLIC_ID.fullmatch(value) for value in values):
+        raise ValueError(f"{field} must contain only public identifiers, without paths or source text.")
+
+
+def _check_similcode(pairs, language, label_view):
+    if label_view not in SIMILCODE_LABEL_VIEWS:
+        raise ValueError("Unsupported SimilCode label_view.")
+    languages = sorted(pairs["language"].unique())
+    if not languages or not set(languages) <= {"java", "csharp"} or (language and languages != [language]):
+        raise ValueError("SimilCode pairs do not match the requested language.")
+    for column in ("case_id", "reference_group"):
+        _check_ids(pairs[column], column)
+    category, clone = pairs["similarity_category"], pairs["clone_type"]
+    if not category.isin(SIMILCODE_CATEGORIES).all() or not clone.isin(SIMILCODE_CLONE_TYPES).all():
+        raise ValueError("Invalid SimilCode similarity category or clone type.")
+    if label_view == "copies_vs_independent" and clone.eq("unrelated").any():
+        raise ValueError("Unrelated cases cannot appear in this SimilCode label_view.")
+    positives = category.ne("different") if label_view == "related" else clone.ne("type4")
+    if not pairs["label"].eq(positives).all():
+        raise ValueError("SimilCode labels do not match the requested label_view.")
+    low = pd.to_numeric(pairs["expected_similarity_min"], errors="coerce")
+    high = pd.to_numeric(pairs["expected_similarity_max"], errors="coerce")
+    if not ((0 <= low) & (low <= high) & (high <= 100)).all():
+        raise ValueError("Invalid SimilCode expected similarity band.")
+    return languages
+
+
+def _source_hashes(metadata, required, optional=()):
+    # Even keys can expose paths. Publish only the adapter's known filenames or partitions.
+    hashes = metadata.get("source_files_sha256")
+    if not isinstance(hashes, dict) or not set(required) <= hashes.keys():
+        raise ValueError("Missing source_files_sha256 for the requested benchmark scope.")
+    selected = {key: hashes[key] for key in (*required, *optional) if key in hashes}
+    if any(not isinstance(value, str) or not re.fullmatch("[0-9a-f]{64}", value) for value in selected.values()):
+        raise ValueError("Invalid source_files_sha256 digest.")
+    return selected
+
+
+def _task_metadata(dataset, adapter, options, name):
+    """Validate task rows and return the canonical name, source hashes and scope fields."""
+    metadata = dataset.metadata
+    split = options.get("split")
+    if adapter == "similcode_pair":
+        languages = _check_similcode(dataset.pairs, options["language"], options["label_view"])
+        hashes = _source_hashes(metadata, ("metadata.csv", "tipos_clon.csv"))
+        return name, hashes, {"label_view": options["label_view"], "languages": languages}
+    if adapter == "codexglue_bcb_pair":
+        if not dataset.pairs["split"].eq(split).all():
+            raise ValueError("CodeXGLUE pairs do not match the requested split.")
+        hashes = _source_hashes(metadata, ("data.jsonl", f"{_SPLITS[split]}.txt"),
+                                [f"{part}.txt" for part in _SPLITS.values()])
+        return f"{name}_{split}", hashes, {}
+    if adapter == "poj104_retrieval":
+        hashes = _source_hashes(metadata, (), _poj_filenames(split))
+        if len(hashes) != 1:
+            raise ValueError("Expected one POJ-104 source digest for the requested split.")
+        return f"{name}_{split}", hashes, {"input_format": next(iter(hashes)).rsplit(".", 1)[1]}
+
+    source, target = options["source_language"], options["target_language"]
+    if {source, target} != {"java", "python"} or metadata.get("exclude_self_matches", False) is not False:
+        raise ValueError("Invalid XLCoST direction or self-exclusion policy.")
+    for frame, language in ((dataset.queries, source), (dataset.corpus, target)):
+        if "language" not in frame or not frame["language"].eq(language).all():
+            raise ValueError("XLCoST rows do not match the requested language direction.")
+    hashes = _source_hashes(metadata, (split,), _SPLITS)
+    return f"{name}_{source}_{target}_{split}", hashes, {
+        "source_language": source, "target_language": target,
+        "languages": [source, target], "direction": f"{source}_to_{target}",
+    }
+
+
+def _public_counts(metadata, adapter, split):
+    counts = {}
+    field = {"similcode_pair": "complete_source_case_count", "codexglue_bcb_pair": "duplicate_ordered_pairs",
+             "poj104_retrieval": "problem_count"}.get(adapter)
+    if field and type(metadata.get(field)) is int and metadata[field] >= 0:
+        counts[field] = metadata[field]
+    if adapter in {"codexglue_bcb_pair", "poj104_retrieval"} and isinstance(metadata.get("official_split_dimensions"), bool):
+        counts["official_split_dimensions"] = metadata["official_split_dimensions"]
+    overlap = {"codexglue_bcb_pair": "shared_methods_by_partition",
+               "xlcost_retrieval": "problem_overlap_by_partition"}.get(adapter)
+    if overlap and isinstance(metadata.get(overlap), dict):
+        counts[overlap] = {key: count for key, count in metadata[overlap].items()
+                           if key in _SPLITS and key != split and type(count) is int and count >= 0}
+    return counts
+
+
+def _public_dataset_metadata(dataset, adapter, options):
+    """Check the selected task before scoring and explicitly project its publishable fields."""
+    metadata = dataset.metadata
+    entry = get_dataset_entry(adapter.rsplit("_", 1)[0])
+    scope = {"adapter": adapter, "task_type": entry.task_type, "dataset_kind": entry.dataset_kind,
+             "languages": list(entry.languages), **_TASK_FIELDS[adapter]}
+    split = options.get("split")
+    if adapter != "similcode_pair":
+        scope["split"] = split
+    if "source_revision" in options:
+        scope["source_revision"] = str(options["source_revision"])
+    if adapter in _PAIR_COLUMNS:
+        if not set(_PAIR_COLUMNS[adapter]) <= set(dataset.pairs):
+            raise ValueError(f"Missing required {adapter} pair fields.")
+        _check_ids(dataset.files["file_id"], "file_id")
+    else:
+        _check_ids(dataset.queries["query_id"], "query_id")
+        _check_ids(dataset.corpus["document_id"], "document_id")
+
+    name, hashes, task_fields = _task_metadata(dataset, adapter, options, entry.name)
+    scope.update(task_fields)
+    for field, expected in scope.items():
+        actual = metadata.get(field)
+        if actual != expected or type(actual) is not type(expected):
+            raise ValueError(f"Prepared dataset does not match the requested {field}.")
+    revision = metadata.get("source_revision")
+    _check_ids([revision], "source_revision")
+    scope.update(source_revision=revision, source_files_sha256=hashes)
+    for field, value in (("name", name), ("license", entry.license), ("source_url", entry.source_url)):
+        if metadata.get(field) == value:
+            scope[field] = value
+    scope.update(_public_counts(metadata, adapter, split))
+    return scope
+
+
+def _prepare_similarity_dataset(adapter, source, destination, options, expected_dataset_sha256=None):
+    # Copying a normalized dataset through pandas can change its manifest bytes.
+    if adapter in _PAIR_COLUMNS:
+        normalized, adapt, load, task = _is_pair_dataset_root, adapt_pair_dataset, load_pair_dataset, "pair"
+    else:
+        normalized, adapt, load, task = _is_retrieval_dataset_root, adapt_retrieval_dataset, load_retrieval_dataset, "retrieval"
+    if not normalized(source):
+        source = adapt(source, adapter=adapter, destination=destination, adapter_options=options)
+    dataset = load(source)
+    if dataset.metadata.get("adapter") != adapter:
+        raise ValueError(f"Prepared dataset does not declare the {adapter!r} adapter.")
+    metadata = _public_dataset_metadata(dataset, adapter, options)
+    fingerprint = _normalized_content_sha256(dataset, task)
+    if expected_dataset_sha256 is not None and fingerprint != str(expected_dataset_sha256).lower():
+        raise ValueError("Prepared dataset fingerprint does not match expected_dataset_sha256.")
+    return dataset, metadata, fingerprint
+
+
 @contextmanager
 def _gzip_csv(path):
     with path.open("wb") as raw, gzip.GzipFile(fileobj=raw, mode="wb", mtime=0, filename="") as zipped:
@@ -56,8 +211,8 @@ def _gzip_csv(path):
 def _pair_results(dataset, output, threshold, batch_size, is_similcode):
     texts = load_code_texts(dataset)
     counts = [0, 0, 0, 0]
-    extra = [column for column in dataset.pairs if column not in {"left_id", "right_id", "label"}]
-    names = ["method", "left_id", "right_id", "label", *extra, "similarity_score"]
+    columns = _PAIR_COLUMNS[dataset.metadata["adapter"]]
+    names = ["method", *columns, "similarity_score"]
     score_path = output / "scores.csv.gz"
     results = []
     with _gzip_csv(score_path) as handle:
@@ -65,21 +220,23 @@ def _pair_results(dataset, output, threshold, batch_size, is_similcode):
         writer.writerow(names)
         for start in range(0, len(dataset.pairs), batch_size):
             part = dataset.pairs.iloc[start:start + batch_size]
-            for left, right, label, *details in part[["left_id", "right_id", "label", *extra]].itertuples(index=False, name=None):
+            for left, right, label, *details in part[columns].itertuples(index=False, name=None):
                 score = Levenshtein.normalized_similarity(texts[left], texts[right])
                 # The threshold is inclusive. Retain source pair ordering and release labels.
                 counts[(0 if label else 1) if score >= threshold else (3 if label else 2)] += 1
                 writer.writerow(("levenshtein", left, right, label, *details, score))
-        results.append({"name": "levenshtein", "configuration": {"preprocess_mode": "none", "weights": [1, 1, 1]},
+        results.append({"name": "levenshtein", "configuration": {"preprocess_mode": "raw", "weights": [1, 1, 1]},
                         "metrics": _threshold_metrics(threshold, *counts)})
         if is_similcode:
-            other = score_pair_dataset(dataset, similarity_options={"feature_weights": {"winnowing": 1.0}})
+            other = score_pair_dataset(dataset, similarity_options={
+                "feature_weights": {"winnowing": 1.0}, "preprocess_mode": "trimmed",
+            })
             for row in other[names[1:]].itertuples(index=False, name=None):
                 writer.writerow(("winnowing", *row))
             labels = other["label"].astype(bool)
             match = other["similarity_score"].ge(threshold)
             counts = [int(mask.sum()) for mask in (match & labels, match & ~labels, ~match & ~labels, ~match & labels)]
-            results.append({"name": "winnowing", "configuration": {"preprocess_mode": "none", "kgram": 5, "window": 4},
+            results.append({"name": "winnowing", "configuration": {"preprocess_mode": "trimmed", "kgram": 5, "window": 4},
                             "metrics": _threshold_metrics(threshold, *counts)})
     paths = [score_path]
     if is_similcode:
@@ -182,19 +339,44 @@ def _retrieval_results(dataset, output, batch_size, k):
     metrics = {key: value / len(queries) for key, value in totals.items()}
     metrics.update(k=k, query_count=len(queries), relevant_count=relevant_total,
                    candidate_count=len(corpus), scored_comparisons=comparisons, retained_score_rows=retained)
-    configuration = {**_TFIDF_OPTIONS, "fit_scope": "fixed unlabeled target corpus", "batch_size": batch_size,
+    configuration = {**_TFIDF_OPTIONS, "preprocess_mode": "raw",
+                     "fit_scope": "fixed unlabeled target corpus", "batch_size": batch_size,
                      "tie_break": "ascending document ID", "exclude_self_matches": exclude_self}
     return [{"name": "character_tfidf_cosine", "configuration": configuration, "metrics": metrics}], [score_path, per_query_path]
 
 
+def _scope_options(adapter, split, source_revision, language, source_language, target_language, label_view):
+    """Normalize the same selection for raw adapters and prepared dataset checks."""
+    options = {"split": _split_name(split)}
+    if source_revision is not None:
+        options["source_revision"] = source_revision
+    if adapter == "similcode_pair":
+        if options["split"] != "test":
+            raise ValueError("SimilCode does not have separate training or validation splits.")
+        options.update(language=_similcode_language(language), label_view=label_view)
+    elif language is not None and not (adapter == "codexglue_bcb_pair" and str(language).strip().lower() == "java"):
+        raise ValueError(f"{adapter} does not support this language selection.")
+    if adapter == "xlcost_retrieval":
+        options.update(source_language=str(source_language).strip().lower(),
+                       target_language=str(target_language).strip().lower())
+    elif (source_language, target_language) != ("java", "python"):
+        raise ValueError("Only XLCoST supports a source and target language direction.")
+    if adapter != "similcode_pair" and label_view != "related":
+        raise ValueError("Only SimilCode supports a label_view selection.")
+    return options
+
+
 def run_similarity_benchmark(adapter, source, output_dir, *, split="test", source_revision=None,
                              language=None, source_language="java", target_language="python", label_view="related",
-                             threshold=0.5, batch_size=32, k=10):
+                             threshold=0.5, batch_size=32, k=10, expected_dataset_sha256=None):
     """Prepare an adapter and write reproducible source-free scores and metrics.
 
     Retrieval scans every eligible candidate in bounded query blocks. For POJ-104
     the output includes at least R ranks per query. Per-query first-hit rank is
     retained even when this rank is below the score export cutoff.
+
+    Normalized inputs are read in place. Supply expected_dataset_sha256 from a
+    trusted run to require the same manifests and source bytes before scoring.
     """
     if adapter not in SIMILARITY_BENCHMARK_ADAPTERS:
         raise ValueError(f"Unsupported benchmark adapter: {adapter}.")
@@ -204,42 +386,37 @@ def run_similarity_benchmark(adapter, source, output_dir, *, split="test", sourc
     threshold = float(threshold)
     if not math.isfinite(threshold) or not 0 <= threshold <= 1:
         raise ValueError("threshold must lie in [0, 1].")
-    is_pair = adapter in _PAIR_ADAPTERS
-    is_similcode = adapter == "similcode_pair"
-    adapt = adapt_pair_dataset if is_pair else adapt_retrieval_dataset
-    load = load_pair_dataset if is_pair else load_retrieval_dataset
-    options = {"split": split}
-    if source_revision is not None:
-        options["source_revision"] = source_revision
-    if is_similcode:
-        options.update(language=language, label_view=label_view)
-    elif adapter == "xlcost_retrieval":
-        options.update(source_language=source_language, target_language=target_language)
+    is_pair = adapter in _PAIR_COLUMNS
+    options = _scope_options(adapter, split, source_revision, language, source_language, target_language, label_view)
     output = Path(output_dir).resolve()
+    dataset, metadata, fingerprint = _prepare_similarity_dataset(
+        adapter, source, output / "dataset", options, expected_dataset_sha256,
+    )
+    if output == dataset.root:
+        # The retrieval report and the input query manifest are both named queries.csv.
+        raise ValueError("Use a separate output directory for a normalized benchmark dataset.")
+    task = "pair" if is_pair else "retrieval"
     output.mkdir(parents=True, exist_ok=True)
-    dataset = load(adapt(source, adapter=adapter, destination=output / "dataset", adapter_options=options))
-    if dataset.metadata.get("adapter") != adapter:
-        raise ValueError(f"Prepared dataset does not declare the {adapter!r} adapter.")
     with TemporaryDirectory(prefix=".results-", dir=output) as temp:
         staged = Path(temp)
         if is_pair:
-            results, paths = _pair_results(dataset, staged, threshold, max(1024, batch_size), is_similcode)
+            results, paths = _pair_results(dataset, staged, threshold, max(1024, batch_size), adapter == "similcode_pair")
         else:
             results, paths = _retrieval_results(dataset, staged, batch_size, k)
-        task = "pair" if is_pair else "retrieval"
         package_versions = ["numpy", "pandas", "rapidfuzz"] if is_pair else ["numpy", "pandas", "scikit-learn", "scipy"]
-        if dataset.metadata.get("input_format") == "parquet":
+        if metadata.get("input_format") == "parquet":
             package_versions.append("pyarrow")
         report = {
             "benchmark_schema_version": 1,
             "task_family": task,
-            "dataset": dataset.metadata,
-            "dataset_sha256": _normalized_content_sha256(dataset, task),
+            "dataset": metadata,
+            "dataset_sha256": fingerprint,
             "normalized_fingerprint_schema": "manifest-bytes-and-files-v1",
             "matheel_version": __version__,
             "runtime": {"python": platform.python_version(), **{name: version(name) for name in package_versions}},
             "implementation_sha256": {name: _hash(Path(__file__).with_name(name)) for name in (
                 "similarity_benchmark.py", "similarity_datasets.py", "datasets.py", "evaluation.py", "similarity.py",
+                "preprocessing.py",
             )},
             "results": results,
             "artifacts": {path.name: {"sha256": _hash(path), "bytes": path.stat().st_size} for path in paths},

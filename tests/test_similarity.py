@@ -33,7 +33,7 @@ def _vectorize(text):
 
 
 def test_lexical_tokenizer_choices_are_exported():
-    assert similarity.available_lexical_tokenizers() == ("raw", "parser")
+    assert similarity.available_lexical_tokenizers() == ("raw", "parser", "raw-v2")
     assert similarity.normalize_lexical_tokenizer("tree-sitter") == "parser"
 
 

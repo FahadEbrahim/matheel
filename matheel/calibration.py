@@ -403,14 +403,14 @@ def precision_recall_curve(
         positive_label=positive_label,
     )
     positive_count, negative_count = _require_two_classes(pairs)
-    selected_thresholds = thresholds
-    if selected_thresholds is None:
-        selected_thresholds = _ordered_curve_thresholds(
-            [score for score, _ in pairs],
-            greater_is_match=greater_is_match,
-        )
-
-    rows = _evaluate_thresholds(pairs, selected_thresholds, greater_is_match=greater_is_match)
+    # AP needs every tied score group in ranking order, even for a sparse display grid.
+    ranked_thresholds = _ordered_curve_thresholds(
+        [score for score, _ in pairs], greater_is_match=greater_is_match
+    )
+    rows = _evaluate_thresholds(pairs, ranked_thresholds, greater_is_match=greater_is_match)
+    average_precision = _average_precision_from_rows(rows)
+    if thresholds is not None:
+        rows = _evaluate_thresholds(pairs, thresholds, greater_is_match=greater_is_match)
     for row in rows:
         row["predicted_positive"] = row["true_positive"] + row["false_positive"]
         row["positive_count"] = positive_count
@@ -418,7 +418,7 @@ def precision_recall_curve(
 
     frame = pd.DataFrame(rows)
     frame.attrs["curve_type"] = "precision_recall"
-    frame.attrs["average_precision"] = _average_precision_from_rows(rows)
+    frame.attrs["average_precision"] = average_precision
     frame.attrs["score_key"] = score_key
     frame.attrs["label_key"] = label_key
     frame.attrs["greater_is_match"] = bool(greater_is_match)

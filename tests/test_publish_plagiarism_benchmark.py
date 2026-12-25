@@ -10,19 +10,28 @@ from scripts.publish_plagiarism_benchmark import BASENAME, ROOT, publish_benchma
 from scripts.run_plagiarism_benchmark import source_fingerprint
 
 
-def _completed_run(tmp_path):
+def _completed_run(tmp_path, *, calibrate=False):
     root = tmp_path / "data"
-    write_pair_dataset(root, files=pd.DataFrame([
+    test = write_pair_dataset(root, files=pd.DataFrame([
         {"file_id": "a", "text": "print(1)"}, {"file_id": "b", "text": "print(1)"},
         {"file_id": "c", "text": "unrelated program"},
     ]), pairs=pd.DataFrame([
         {"left_id": "a", "right_id": "b", "label": 1},
         {"left_id": "a", "right_id": "c", "label": 0},
     ]))
-    protocol = freeze_benchmark_protocol({"pair_metrics": ["f1", "auroc"], "datasets": [
+    manifest = {"pair_metrics": ["f1", "auroc"], "datasets": [
         {"name": "pairs", "task": "pair", "path": str(root), "split": "test",
          "source_url": "https://example.org/data", "source_revision": "a" * 40},
-    ]})
+    ]}
+    if calibrate:
+        validation = tmp_path / "validation"
+        write_pair_dataset(validation, files=[
+            {"file_id": "a", "text": "first"}, {"file_id": "b", "text": "first"},
+            {"file_id": "c", "text": "second"},
+        ], pairs=test.pairs)
+        manifest["threshold_policy"] = {"mode": "validation_f1"}
+        manifest["datasets"][0].update(validation_path=str(validation), validation_split="validation")
+    protocol = freeze_benchmark_protocol(manifest)
     methods = [{"name": "lev", "feature_weights": {"levenshtein": 1}}, {"name": "lcs", "feature_weights": {"lcs": 1}}]
     results = tmp_path / "results"
     complete, _ = run_benchmark_protocol(protocol, [methods[0]], score_artifact_dir=results / "scores")
@@ -65,6 +74,17 @@ def test_publication_validates_completed_results_and_zips_only_indexed_scores(tm
         assert len([name for name in bundle.namelist() if name.startswith("scores/")]) == 1
         assert not any("unindexed" in name for name in bundle.namelist())
         assert "protocol.local.json" not in bundle.namelist()
+
+
+def test_calibrated_publication_keeps_held_out_predictions_separate(tmp_path):
+    results, protocol, methods = _completed_run(tmp_path, calibrate=True)
+    summary = _publish(tmp_path, results, protocol, methods)
+    assert summary["score_files"] == 2
+    with zipfile.ZipFile(tmp_path / "release" / "scores.zip") as bundle:
+        index = json.loads(bundle.read("score_index.json"))
+        assert len(index["score_artifacts"]) == len(index["validation_artifacts"]) == 1
+        name = index["validation_artifacts"][0]["filename"]
+        assert name.startswith("validation_") and f"scores/{name}" in bundle.namelist()
 
 
 def test_publication_waits_for_merged_result_before_changing_outputs(tmp_path):

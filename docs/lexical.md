@@ -49,7 +49,7 @@ Token ratios use whitespace splitting, independent of `lexical_tokenizer`. Mathe
 - `winnowing`: token fingerprints from k-grams and sliding-window minima.
 - `gst`: Greedy String Tiling over token sequences.
 
-These use Matheel's code-token regex after preprocessing. Set `lexical_tokenizer="parser"` or CLI `--lexical-tokenizer parser` to compare tree-sitter leaf node types instead. Parser-derived streams reduce sensitivity to identifier spelling; see [Tokenization and limits](tokenization.md).
+Winnowing and GST tokenize code after preprocessing. Use `lexical_tokenizer="raw-v2"` or CLI `--lexical-tokenizer raw-v2` to preserve Unicode identifiers. The default `raw` reproduces earlier results. Select `parser` to compare tree-sitter leaf node types and reduce sensitivity to identifier spelling. See [Tokenization and limits](tokenization.md).
 
 ## Feature Weights
 
@@ -91,7 +91,7 @@ If you omit `feature_weights`, the default remains `semantic=0.7` and `levenshte
 | `jaro_winkler_prefix_weight` | Jaro-Winkler prefix bonus. |
 | `winnowing_kgram`, `winnowing_window` | Winnowing fingerprint generation. |
 | `gst_min_match_length` | Minimum GST tile length. |
-| `lexical_tokenizer` | Winnowing and GST: `raw` or `parser`. |
+| `lexical_tokenizer` | Winnowing and GST support `raw`, `raw-v2` and `parser`. |
 
 ```bash
 matheel compare sample_pairs.zip \
