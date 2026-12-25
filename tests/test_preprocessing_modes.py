@@ -37,7 +37,7 @@ def test_explicit_mode_identity_preserves_legacy_default():
     ("raw", b"  abc   \n", 1 / 3),
     ("trimmed", b"abc", 1.0),
 ])
-def test_preparation_and_scores_match_across_entry_points(tmp_path, mode, prepared, expected):
+def test_preparation_and_scores_match_across_entry_points(tmp_path, monkeypatch, mode, prepared, expected):
     left, right = "  abc   \r\n", "abc"
     files = [{"file_id": "a", "text": left}, {"file_id": "b", "text": right}]
     pair = write_pair_dataset(tmp_path / "pairs", files=files,
@@ -60,13 +60,31 @@ def test_preparation_and_scores_match_across_entry_points(tmp_path, mode, prepar
             scored, _ = evaluate(dataset, similarity_options=options, **callback)
             assert scored["similarity_score"].iloc[0] == pytest.approx(expected)
 
+    # Mixed code metrics pass through calculate_similarity a second time.
+    monkeypatch.setattr("matheel.similarity.score_code_metric_pair",
+                        lambda a, b, **kw: inspect_input(a, b, None))
+    scored, _ = evaluate_pair_dataset(pair, similarity_options={
+        "preprocess_mode": mode, "feature_weights": {"code_metric": 1}, "code_metric": "codebleu",
+    })
+    assert scored.similarity_score.iloc[0] == pytest.approx(expected)
+
+    seen = []
+
+    def capture(*args, **kwargs):
+        text = preprocess_code(*args, **kwargs)
+        seen.append(text.encode())
+        return text
+
+    monkeypatch.setattr("matheel.evaluation.preprocess_code", capture)
     for command, dataset in [("evaluate-pairs", pair), ("evaluate-retrieval", retrieval)]:
+        seen.clear()
         output = tmp_path / f"{command}.csv"
         result = CliRunner().invoke(main, [
             command, str(dataset.root), "--preprocess-mode", mode, "--scores-out", str(output),
             "--metrics-out", str(tmp_path / f"{command}.json"),
         ])
         assert result.exit_code == 0, result.output
+        assert seen == [prepared, b"abc"]
         assert pd.read_csv(output)["similarity_score"].iloc[0] == pytest.approx(expected)
 
 
